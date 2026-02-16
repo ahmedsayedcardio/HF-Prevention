@@ -1,0 +1,2971 @@
+---
+title: "HF Prevention"
+format: html
+editor: visual
+editor_options: 
+  chunk_output_type: console
+---
+
+# Setup
+
+## Libraries
+
+```{r}
+#Load libs
+packs <- c("data.table", "dplyr", "stringr",
+           "stringr", "haven", "PooledCohort",
+           "ggplot2", "scales",  "survey",
+           "flextable", "ggsci", "ggthemes",
+           "scales"
+           )
+lapply(packs, require, character.only = TRUE)
+options(survey.lonely.psu = "adjust")
+```
+
+## Self-made functions
+
+### Analytic
+
+```{r}
+#Quantiles
+qs <- function(variable) quantile(variable, seq(0, 1, 0.05), na.rm = T)
+
+#Functions to create PE/CI
+make_pe_ci_mil <- function(pe, lci, uci, n = 1) {
+  paste0(pe %>% tomil(n = n),
+         " [", lci %>% tomil(n = n), " to ", uci %>% tomil(n = n), "]") %>% str_replace("\\[ ", "\\[")
+}
+
+make_pe_ci <- function(pe, lci, uci, round_n = 1) {
+  paste0(pe %>% round(round_n) %>% comma,
+         " [", lci %>% round(round_n) %>% comma, " to ",
+         uci %>% round(round_n) %>% comma, "]") %>%
+    str_replace("\\[ ", "\\[")
+}
+
+make_prop_pe_ci <- function(prop_pe, prop_lci, prop_uci) {
+paste0( (100*prop_pe) %>% r1,
+                                " [", (100*prop_lci) %>% r1, " to ", (100*prop_uci) %>% r1, "]") %>% str_replace("\\[ ", "\\[")
+}
+
+make_prop_pe_ci_pct <- function(prop_pe, prop_lci, prop_uci) {
+  paste0( (100*prop_pe) %>% r1,
+          "% [95%CI: ", (100*prop_lci) %>% r1, "% to ", (100*prop_uci) %>% r1, "%]") %>%
+    str_replace("\\[ ", "\\[") %>%
+    str_squish
+  
+}        
+
+
+#Function to rename columns. Please note that this is a more general function not intended purely for this analysis and therefore contains other variables irrelevant to it.
+nhanes_rename <- function(x) { x %>% rename(any_of(c(
+  #Survey cycle and demographics
+  "survey_cycle" = "SDDSRVYR",
+  "age" = "RIDAGEYR",
+  "sex" = "RIAGENDR",
+  "race" = "RIDRETH3",
+  #Medical conditions
+  "htn" = "BPQ020",
+  "dyslipid" = "BPQ080",
+  "dm" = "DIQ010",
+  "pre_dm" = "DIQ160",
+  "chd" = "MCQ160C",
+  "angina" = "MCQ160D",
+  "mi" = "MCQ160E",
+  "stroke" = "MCQ160F",
+  "smoke_100" = "SMQ020",
+  "smoke_now" = "SMQ040",
+  "cancer" = "MCQ220",
+  "dialysis" = "KIQ025",
+  "failing_kidney" = "KIQ022",
+  "hf" = "MCQ160B",
+  #Medical recommendations
+  "salt_adv_take" = "MCQ371C",
+  "chol_meds_adv" = "BPQ090D",
+  "chol_meds_take" = "BPQ100D",
+  "htn_meds_adv" = "BPQ040A",
+  "htn_meds_take" = "BPQ050A",
+  "aspirin_adv" = "RXQ510",
+  "aspirin_adv_take" = "RXQ515",
+  "aspirin_indep" = "RXQ520",
+  #Exam data
+  "sbp_1" = "BPXOSY1",
+  "sbp_2" = "BPXOSY2",
+  "sbp_3" = "BPXOSY3",
+  "sbp_1" = "BPXSY1",
+  "sbp_2" = "BPXSY2",
+  "sbp_3" = "BPXSY3",
+  "dbp_1" = "BPXODI1",
+  "dbp_2" = "BPXODI2",
+  "dbp_3" = "BPXODI3",
+  "dbp_1" = "BPXDI1",
+  "dbp_2" = "BPXDI2",
+  "dbp_3" = "BPXDI3",
+  "bmi" = "BMXBMI",
+  #Lab values
+  "fasting_glucose" = "LBXGLU",
+  "hba1c" = "LBXGH",
+  "apo_b" = "LBXAPB",
+  "ldl" = "LBDLDL",
+  "ldl_mh" = "LBDLDLM",
+  "ldl_nih" = "LBDLDLN",
+  "tg" = "LBXTR",
+  "hdl" = "LBDHDD",
+  "tc" = "LBXTC",
+  "creatinine" = "LBXSCR",
+  "urine_creatinine" = "URXUCR",
+  "urine_albumin" = "URXUMS",
+  "platelets" = "LBXPLTSI",
+  "potassium" = "LBXSKSI"
+)))
+}
+
+
+#Import an nhanes file given an NHANES folder and file
+import_nhanes <- function(nhanes_pair) {
+          
+          #State directory of files
+          files <- dir(paste0(nhanes_dir, nhanes_pair[1])) %>%
+            #Select desired survey_cycles
+            str_subset("P_|_I|_H|_G")
+          
+          
+          #Import files in a given subfolder (lapply is not needed here, but it is made to be more general in case you need more than 1 file a year)
+          lapply(files,
+                 function(file) {
+                    
+                    #Read the file
+                    data <- read_xpt(file = paste0(nhanes_dir, 
+                                                   nhanes_pair[1], "/", 
+                                                   file)
+                                     )
+                    #Rename columns
+                    data <- nhanes_rename(data)
+                    
+                    #If meds, start command to join medications together
+                    if(nhanes_pair[2] == "meds") {
+                      
+                      #Join medications together
+                      if("RXDDRUG" %in% colnames(data)) {
+                        data <- data %>%
+                          group_by(SEQN) %>%
+                          summarise(drug_names = paste(RXDDRUG, collapse = "; ")
+                                    )
+                        
+                      } else if("RXD240B" %in% colnames(data)) {
+                        
+                        data <- data %>%
+                          group_by(SEQN) %>%
+                          summarise(drug_names = paste(RXD240B, collapse = "; "),
+                                    )
+                      }
+                    }
+                    
+                    #Return the object
+                    data
+                   
+                 }
+                    
+          ) %>%
+            #Use rbindlist in case you are importing several years at once
+            rbindlist(fill = T) -> data
+          
+          
+}
+
+#Convert 1/0 binaries
+convert_10 <- function(x) ifelse(x == 1, "yes", "no") %>% factor
+
+
+#Convert variables coded as 1279 in NHANES to Yes/No
+convert_1279 <- function(variable, yes_ind = "Yes", no_ind = "No") {
+  fcase(variable == 1, yes_ind,
+        variable == 2, no_ind)
+}
+
+#Convert variables coded as 123479 in NHANES to Yes/No (this is for aspirin use)
+convert_123479 <- function(variable, yes_ind = "Yes", no_ind = "No") {
+  fcase(variable %in% c(1, 3), yes_ind,
+        variable %in% c(2, 4), no_ind)
+}
+
+
+#Convert race for PCE (White and Black only; everyone is assigned to White if they're not Black)
+convert_race_pce <-  function(variable) {
+  fcase(variable %in% c(1, 2, 3, 6, 7), "white",
+        variable == 4, "black"
+        )
+}
+
+#Convert race
+convert_race_complete <-  function(variable) {
+  fcase(variable %in% c(1, 2), "Hispanic",
+        variable == 3, "Non-Hispanic White",
+        variable == 4, "Non-Hispanic Black",
+        variable == 6, "Non-Hispanic Asian",
+        variable == 7, "Other (including multiracial)"
+        )
+}
+
+#Function to indicate if drug was taken
+find_drug <- function(drugs_column, drug_string, yes_ind = "Yes", no_ind = "No") {
+  fifelse(str_detect(drugs_column, drug_string), yes_ind, no_ind)
+}
+
+#Function to indicate if indication is present
+find_ind <- function(inds_column, ind_string, yes_ind = "Yes", no_ind = "No") {
+  fifelse(str_detect(inds_column, ind_string), yes_ind, no_ind)
+}
+
+
+#Create a function to get survey means and CIs
+svymean_df <- function(design, variables, n) {
+  
+  #Get chosen variables in the form of "or"
+  variables[2] %>%
+    #Convert to character
+    paste0 %>%
+    #Replace + with or
+    str_replace_all("\\+", "\\|") %>%
+    #Squish together
+    str_replace_all(" \\| ", "\\|") -> chosen_vars
+  
+  #Get the part of svymean's name that corresponds to the variable name
+  svymean(design = design, variables, na.rm = T) %>%
+    names %>%
+    str_extract(chosen_vars) -> chosen_vars
+  
+  
+  #Produce data.table containing the information on totals
+  data.table(
+    #Variable
+    var = chosen_vars,
+    #Variable level
+    #Total
+    pe = svymean(design = design, variables, na.rm = T) %>%
+      data.frame %>%
+      {.$mean},
+    #LCI
+    lci = svymean(design = design, variables, na.rm = T) %>% confint %>% data.frame %>% {.$X2.5..},
+    #UCI
+    uci = svymean(design = design, variables, na.rm = T) %>% confint %>% data.frame %>% {.$X97.5..}
+  ) -> mean_df
+  
+  
+  #Add PE/CI col
+  mean_df[, pe_ci := make_pe_ci(pe, lci, uci, round_n = n)]
+  
+  #Return
+  mean_df
+  
+}
+
+#Create a function to neatly get survey totals/proportions and confidence intervals
+svytotal_df <- function(design, variables) {
+  
+  #Get chosen variables in the form of "or"
+  variables[2] %>%
+    #Convert to character
+    paste0 %>%
+    #Replace + with or
+    str_replace_all("\\+", "\\|") %>%
+    #Squish together
+    str_replace_all(" \\| ", "\\|") -> chosen_vars
+  
+  #Get the part of svytotal's name that corresponds to the variable name
+  svytotal(design = design, variables, na.rm = T) %>%
+    names %>%
+    str_extract(chosen_vars) -> chosen_vars
+  
+  #Get the part of svytotal's name that corresponds to the variable value
+  svytotal(design = design, variables, na.rm = T) %>%
+    names %>%
+    str_remove_all(chosen_vars) -> chosen_vars_levels
+  
+  #Produce data.table containing the information on totals
+  data.table(
+    #Variable
+    var = chosen_vars,
+    #Variable level
+    value = chosen_vars_levels,
+    #Total
+    pe = svytotal(design = design, variables, na.rm = T) %>%
+      data.frame %>%
+      {.$total},
+    #LCI
+    lci = svytotal(design = design, variables, na.rm = T) %>% confint %>% data.frame %>% {.$X2.5..},
+    #UCI
+    uci = svytotal(design = design, variables, na.rm = T) %>% confint %>% data.frame %>% {.$X97.5..}
+  ) -> total_df
+  
+  lapply(chosen_vars_levels,
+         function(level) {
+           form <- bquote(~ .(variables[[2]]) == .(level))
+           #Get proportion
+           svyciprop(design = design, 
+          formula = form, na.rm = T
+          ) %>% {data.table(
+               prop_pe = .[1],
+               prop_lci = attr(., "ci") %>% .["2.5%"],
+               prop_uci = attr(., "ci") %>% .["97.5%"]
+             )}
+         }
+  ) %>%
+    rbindlist -> props_df
+  
+  #Bind
+  df <- cbind(total_df, props_df)
+  
+  #Make pe/ci columns
+  df[, pe_ci := make_pe_ci_mil(pe, lci, uci)]
+  df[, prop_pe_ci :=  make_prop_pe_ci(prop_pe, prop_lci, prop_uci)]
+  df[, prop_pe_ci_pct :=  make_prop_pe_ci_pct(prop_pe, prop_lci, prop_uci)]
+  
+  #Return
+  print(df)
+  
+}
+
+#Function to bootstrap differences in eligibility
+boot_diff <- function(survey_object = sdata_rep, call_var) {
+withReplicates(
+  design = survey_object,
+  return.replicates = T,
+  theta = call_var
+) -> rep_result
+
+  #Collect
+  data.table(prop_pe = rep_result$theta[1],
+             prop_uci = rep_result$replicates %>% quantile(c(0.975)),
+             prop_lci = rep_result$replicates %>% quantile(c(0.025))
+             ) -> rep_result_df
+  
+  #Calculate absolutes
+  rep_result_df[, pe := prop_pe * sum(survey_object$variables$weight)]
+  rep_result_df[, lci := prop_lci * sum(survey_object$variables$weight)]
+  rep_result_df[, uci := prop_uci * sum(survey_object$variables$weight)]
+  
+  #Return
+  print(rep_result_df)
+}
+
+#Difference (without bootstrap, using a simplifying normality assumption)
+diff_fn <- function(survey_object) {
+svymean(design = survey_object,
+        ~ 
+          I(new_1 == "yes") +
+          I(old_1 == "yes") +
+          I(new_1_mod == "yes")) -> svymean_object
+
+svycontrast(stat = svymean_object,
+            list(diff_new_old = 
+              c(
+                `I(new_1 == "yes")TRUE` = 1,
+                `I(old_1 == "yes")TRUE` = -1
+              ),
+              diff_new_mod_old = 
+                c(
+                  `I(new_1_mod == "yes")TRUE` = 1,
+                  `I(old_1 == "yes")TRUE` = -1
+                )
+            )
+            ) -> svycontrast_object
+
+data.table(prop_pe = svycontrast_object,
+           prop_lci = svycontrast_object %>% confint %>% {.[, 1]},
+           prop_uci = svycontrast_object %>% confint %>% {.[, 2]}) -> result_df
+
+#Calculate absolutes
+result_df[, pe := prop_pe * sum(survey_object$variables$weight)]
+result_df[, lci := prop_lci * sum(survey_object$variables$weight)]
+result_df[, uci := prop_uci * sum(survey_object$variables$weight)]
+result_df[, type := c("all", "mod")]
+
+#Return
+result_df
+}
+
+
+#Get means/CIs
+mean_ci <- function(x) data.table(mean(x), quantile(x, 0.025), quantile(x, 0.975))
+
+```
+
+### Aesthetic
+
+```{r}
+
+#Create PE (CI) column
+pe_ci <- function(pe = pe, lci = lci, uci = uci, rounding = 2) {
+  paste0(
+    pe  %>% round(rounding) %>% format(nsmall = rounding), " (", 
+    lci %>% round(rounding) %>% format(nsmall = rounding), " to ",
+    uci  %>% round(rounding) %>% format(nsmall = rounding),
+    ")"
+  )
+}
+
+
+#Loop over numeric variables, sex, and binary (Yes/no) variables and summarize
+sum_var <- function(dataset, variable) {
+  #Numeric vars 
+  if(variable %in% numeric_variables) {
+    dataset[, 
+      paste0(median(get(variable), na.rm = T) %>% round(1) %>% format(nsmall = 1),
+             " (", 
+             iqr(get(variable)), ")"
+      )
+    ]
+  } 
+  
+  #Sex
+  else if(variable %>% str_detect("sex|gender")) {
+    paste0(dataset[get(variable) %in% c("female", "Female", "Women", "women"), .N] %>% scales::comma(),
+           " (", (100*dataset[get(variable) %in% c("female", "Female", "Women", "women"), .N]/dataset[, .N]) %>% r1, "%)")
+  }
+  
+  #Binary vars
+  else if(variable %in% binary_variables) {
+    paste0(dataset[get(variable) %in% c("Yes", "yes"), .N] %>% scales::comma(),
+           " (", (100*dataset[get(variable) %in% c("Yes", "yes"), .N]/dataset[, .N]) %>% r1, "%)")
+  }
+}
+
+
+#Get IQRs
+iqr <- function(x, rounding = 1) {
+  paste0(
+    quantile(x, 0.25, na.rm = T) %>% round(rounding) %>% format(nsmall = rounding),
+    " to ",
+    quantile(x, 0.75, na.rm = T) %>% round(rounding) %>% format(nsmall = rounding)
+  )
+  
+}
+
+#Round to 1 decimal and include zero if needed
+r1 <- function(x) {
+  x %>% round(1) %>% format(nsmall = 1)
+}
+
+#Round to 2 decimals and include zero if needed
+r2 <- function(x) {
+  x %>% round(2) %>% format(nsmall = 2)
+}
+
+#Convert to million
+tomil <- function(x, n = 1) {
+  format(round(x / 1e6, n), nsmall = n, trim = T)
+}
+
+#Perform some aesthetic modifications for flextables
+flextable_aes <- function(table, table_title) {
+  
+  #Table font
+  table <- flextable::font(table, fontname = "Times New Roman", part = "all")
+  
+  #Align everything centrally
+  table <- flextable::align(table, align = "center", part = "all")
+  
+  #Table heading
+  table <- flextable::set_caption(table, caption = table_title)
+  
+  #Align footer to the left
+  table <- flextable::align(table, align = "left", part = "footer")
+  
+  
+  #Set Table width
+  table <- flextable::width(table, width = 1.5, unit = "in")
+  
+  #Bold
+  table <- flextable::bold(table, part = "header")
+  
+  #Borders
+  table <- table %>% border_inner %>% border_outer
+  
+  #Print
+  table
+}
+
+
+```
+
+## Import
+
+```{r}
+
+#The lefthand side is the name of the folder in which the respective NHANES data files should be deposited. The lefthand side is the name that will be used for the data.frame in R
+folders_dfs <- list(
+  c("Demographics", "demo"),
+  c("LDL_TG_Measure", "ldl_tg_measure"),
+  c("TC_measure", "tc_measure"),
+  c("HDL_Measure", "hdl_measure"),
+  c("Glycohemoglobin", "hba1c"),
+  c("Fasting_Glucose", "fasting_glucose"),
+  c("BMI", "bmi"),
+  c("BP_Measure", "bp_measure"),
+  c("BP_Chol", "bp_chol"),
+  c("Diabetes", "dm_df"),
+  c("Smoke", "smoke_df"),
+  c("Urine albumin and creatinine", "urine_alb_cr"),
+  c("Medical Conditions", "med_conds"),
+  c("Biochem Profile", "biochem"),
+  c("Aspirin", "aspirin"),
+  c("Meds", "meds"),
+  c("CBC", "cbc"),
+  c("Kidney", "kidney"),
+  c("Insurance", "insurance")
+)
+
+#Get NHANES directory (INSERT YOUR OWN DIRECTORY HERE)
+nhanes_dir <- "C:/Ahmed's Stuff/ResearchStuff/NHANES_Data/"
+
+#Lapply to import NHANES data for a given set of variables
+lapply(folders_dfs, function(folder) import_nhanes(folder)) -> data
+
+#Use Reduce to successively merge elements of the data list
+Reduce(function(x, y) merge(x, y, all = T, by = "SEQN"), data) -> data
+
+##TABLE 1 FUNCTION
+table1_create <- function(dataset, variables, table1_title, 
+                          strata_var = NULL, 
+                          p_values = FALSE,
+                          p_values_col_ind = 5,
+                          table_width = 3,
+                          numeric_variables, binary_variables
+) {
+  
+  #Store variable names
+  var_names <- names(variables)
+  
+  
+  #Get overall CCs using the sum_var function
+  lapply(var_names, function(variable) sum_var(dataset, variable)) -> overall_values
+  
+  #Create strata CCs using the same but with an additional layer of looping for strata levels
+  if(!is.null(strata_var)) {
+    
+    #Strata levels  
+    strata_levels <- dataset[, get(strata_var) %>% factor %>% levels]
+    
+    #Apply over levels of strata of interest
+    lapply(1:length(strata_levels),
+           function(i)
+           {
+             stratum <- strata_levels[[i]]
+             #CCs of level 1
+             lapply(var_names, function(variable) sum_var(dataset = dataset[get(strata_var) == stratum], variable)) %>%
+               unlist
+           }
+    ) -> strata_values
+    
+    
+  }
+  
+  
+  #Create data.table containing the relevant variables
+  data.table(
+    variable_names = variables %>% unlist,
+    variable_values = overall_values %>% unlist
+  ) -> table1_df
+  
+  #Create new columns with the corresponding values for each strata
+  if(!is.null(strata_var)) {
+    for(i in 1:length(strata_values)) {
+      table1_df[, paste0("level_", i) := strata_values[[i]]]
+      setnames(table1_df, old = paste0("level_", i), new = strata_levels[i])
+    }
+  }
+  
+  #Get p-values if necessary
+  if(p_values) {
+    #Loop over variables to get test statistics
+    lapply(var_names, 
+           function(var_name) test_var(dataset, variable = var_name, strata_var)) %>% unlist -> pvals
+    table1_df[, p_values := pvals]
+  }
+  
+  #Rename and create a flextable
+  table1_df %>%
+    rename(any_of(c(
+      "Variables" = "variable_names",
+      "Overall" = "variable_values",
+      "P-values*" = "p_values"
+    ))) %>%
+    flextable %>% 
+    flextable_aes(table1_title) %>%
+    bold(j = 1) %>%
+    width(width = table_width) -> table_flex
+  
+  #Add P-value if relevant
+  if(p_values) {
+    table_flex <- footnote(table_flex, 
+             ref_symbols = footnote_symbol(1), 
+             j = p_values_col_ind,
+             value = as_paragraph("P-values were obtained from Wilcoxon test for continuous variables or from a Chi-square test for categorical variables."))
+  }
+  
+  #Produce table
+  table_flex
+}
+```
+
+## Clean & Prep
+
+```{r}
+
+#Convert variables coded as 1, 2, 7, or 9
+columns_1279 <- c("pre_dm", "dm", "htn", "smoke_100",
+                  "chd", "mi", "stroke", "angina", 
+                  "cancer", "htn_meds_adv", "htn_meds_take",
+                  "aspirin_adv", "aspirin_indep", 
+                  "failing_kidney", "dialysis", "hf"
+                  )
+data[, (columns_1279) := lapply(.SD, convert_1279, "yes", "no"), 
+     .SDcols = columns_1279]
+
+#Convert hypertension meds to no if appropriate 
+data[, htn_meds_take := fifelse(htn == "no" | htn_meds_adv == "no", "no", htn_meds_take)]
+
+
+#Denote column containing "Taking aspirin independently"
+data[, aspirin_indep := fcase(
+  aspirin_indep == "yes", "yes",
+  aspirin_adv_take == "no" | aspirin_indep == "no", "no"
+)]
+
+#Denote column for any aspirin use
+data[, aspirin := fcase(
+  aspirin_adv_take == "yes" | aspirin_indep == "yes", "yes",
+  (aspirin_indep == "no") | (aspirin_adv_take == "no" & aspirin_adv == "yes"), "no"
+)]
+
+
+#Convert sex
+data[, sex := fcase(
+    sex == 1, "male",
+    sex == 2, "female"
+)]
+
+
+#Build a string for statins
+statin_string <- c("(?i)LOVASTATIN|PRAVASTATIN|FLUVASTATIN|ROSUVASTATIN|PITAVASTATIN|ATORVASTATIN|SIMVASTATIN|CERIVASTATIN")
+
+#Build a string for antiplatelets
+platelet_string <- c("(?i)CLOPIDOGREL|PRASUGREL|TICAGRELOR|TICLOPIDINE|DIPYRIDAMOLE|CILOSTAZOL")
+
+#Build a string for anticoag
+anticoag_string <- c("(?i)APIXABAN|RIVAROXABAN|EDOXABAN|DABIGRAN|ENOXAPARIN|FONDAPARINAUX|HEPARIN|WARFARIN")
+
+#Build a string for steroids
+steroid_string <- c("(?i)CORTISONE|BETAMETHASONE|DEXAMETHASONE|FLUDROCORTISONE|HYDROCORTISONE|METHYLPREDNISOLONE|PREDNISOLONE|PREDNISONE")
+
+#Build a string for NSAIDs
+nsaid_string <- c("(?i)DICLOFENAC|IBUPROFEN|INDOMETHACIN|KETOPROFEN|FENOPROFEN|NAPROXEN|MELOXICAM|KETOROLAC|DIFLUINSAL|MEFENAMIC ACID|TIAPROFENIC ACID")
+
+ssri_string <- c("(?i)CITALOPRAM|ESCITALOPRAM|FLUOXOTINE|FLUVOXAMINE|PAROXETINE|SERTRALINE|VENLAFAXINE|DULOXETINE")
+
+#Indicate drug use
+data[, statin := find_drug(drug_names, statin_string, "yes", "no")]
+data[, ssri := find_drug(drug_names, ssri_string, "yes", "no")]
+data[, nsaid := find_drug(drug_names, nsaid_string, "yes", "no")]
+data[, steroid := find_drug(drug_names, steroid_string, "yes", "no")]
+data[, anticoag := find_drug(drug_names, anticoag_string, "yes", "no")]
+data[, platelet := find_drug(drug_names, platelet_string, "yes", "no")]
+
+#Convert race
+data[, race_pce := convert_race_pce(race)]
+data[, race := convert_race_complete(race)]
+data[, black := fifelse(race == "Non-Hispanic Black", "yes", "no")]
+data[, hispanic := fifelse(race == "Hispanic", "yes", "no")]
+data[, asian := fifelse(race == "Asian", "yes", "no")]
+data[, race_binary := factor(fifelse(race == "Non-Hispanic White", "Non-Hispanic White", "Non-Hispanic Black, Hispanic, or Other Minority"), ordered = F)]
+
+#Convert current smoking habits
+data[, smoke_now := fcase(
+  smoke_now == 1, "yes",
+  smoke_now == 2, "yes",
+  smoke_now == 3, "no",
+  smoke_100 == "no", "no"
+)]
+
+#Create obesity
+data[, obesity := fifelse(bmi >= 30, "yes", "no")]
+
+#Create BP variables that take the mean of any number of measurements
+library(kit)
+data[, sbp_any := pmean(sbp_1, sbp_2, sbp_3, na.rm = T)]
+data[, dbp_any := pmean(dbp_1, dbp_2, dbp_3, na.rm = T)]
+
+#Calcualte avg systolic and diastolic BP
+data[, sbp := (sbp_1 + sbp_2 + sbp_3)/3]
+data[, dbp := (dbp_1 + dbp_2 + dbp_3)/3]
+
+#Define insulin use
+insulin_string <- c("INSULIN|LISPRO|ASPART|GLULISINE|NPH|GLARGINE|DETEMIR|DEGLUDEC")
+ddp4_string <- c("SITAGLIPTIN|LINAGLIPTIN|ALOGLIPTIN|SAXAGLIPTIN")
+tzds_string <- c("REPAGLINIDE|NATEGLINIDE")
+sulfonylureas_string <- c("GLIPIZIDE|GLIMEPIRIDE|GLYBURIDE|GLICLAZIDE|TOLBUTAMIDE|CARBUTAMIDE|TOLAZAMIDE|CHLORPROPAMIDE")
+meglitinides_string <- c("PIOGLITAZONE|ROSIGLITAZONE")
+insulin_string <- c("INSULIN|LISPRO|ASPART|GLULISINE|NPH|GLARGINE|DETEMIR|DEGLUDEC")
+amylin_string <- c("PRAMLINTIDE")
+data[, insulin := find_drug(drug_names, insulin_string, "Yes", "No")]
+data[, ddp4 := find_drug(drug_names, ddp4_string, "Yes", "No")]
+data[, tzds := find_drug(drug_names, tzds_string, "Yes", "No")]
+data[, sulfonylureas := find_drug(drug_names, sulfonylureas_string, "Yes", "No")]
+data[, meglitinides := find_drug(drug_names, meglitinides_string, "Yes", "No")]
+data[, insulin := find_drug(drug_names, insulin_string, "Yes", "No")]
+data[, amylin := find_drug(drug_names, amylin_string, "Yes", "No")]
+data[, dm_drug := fifelse(str_detect(paste0(insulin, ddp4, tzds, sulfonylureas, meglitinides, insulin, amylin), "Yes"), "Yes", "No")]
+
+#Define DM
+data[, dm := fcase(
+  hba1c >= 6.5, "yes",
+  fasting_glucose >= 126, "yes",
+  dm_drug == "yes", "yes",
+  hba1c < 6.5 | fasting_glucose < 126, "no"
+  )]
+
+#Calculate sex-specific constants for eGFR estimation
+data[, alpha := fifelse(sex == "male", -0.302, -0.241)]
+data[, k := fifelse(sex == "male", 0.9, 0.7)]
+data[, constant := fifelse(sex == "male", 1, 1.012)]
+
+#Calculate eGFR
+data[, egfr :=
+    142 *
+    (pmin(creatinine/k, 1)^alpha) *
+    (pmax(creatinine/k, 1)^-1.2) *
+    (0.9938^age) *
+    constant
+    ]
+
+
+#Create albumin/creatinine ratio
+data[, uacr := urine_albumin/(10*urine_creatinine/1000)]
+
+```
+
+## Risk reduction
+
+### Calculate risk
+
+```{r}
+
+#Create capped versions of variables
+data[, tc_cap := fcase(
+  tc < 130, 130,
+  tc > 320, 320,
+  rep(TRUE, .N), tc
+)]
+data[, sbp_cap := fcase(
+  sbp < 90, 90,
+  sbp > 200, 200,
+  rep(TRUE, .N), sbp
+)]
+
+data[, hdl_cap_prevent := fcase(
+  hdl < 20, 20,
+  hdl > 100, 100,
+  rep(TRUE, .N), hdl
+)]
+
+data[, bmi_cap_prevent := fcase(
+  bmi < 18.5, 18.5,
+  bmi > 40, 40,
+  rep(TRUE, .N), bmi
+)]
+
+data[, egfr_cap_prevent := fcase(
+  egfr < 15, 15,
+  egfr > 140, 140,
+  rep(TRUE, .N), egfr
+)]
+
+data[, eligible := fifelse(
+  age >= 30 & age <= 79, 1, 0
+)]
+#Calculate 10-year risk using PREVENT
+data[eligible == 1, hf_risk_10yr := predict_10yr_hf_risk(
+  age_years = age,
+  sex = sex,
+  bp_sys_mmhg = sbp_cap,
+  bmi = bmi_cap_prevent,
+  diabetes = dm,
+  bp_meds = htn_meds_take,
+  chol_total_mgdl = tc_cap,
+  chol_hdl_mgdl = hdl_cap_prevent,
+  statin_meds = statin,
+  smoke_current = smoke_now,
+  egfr = egfr_cap_prevent,
+  equation = "Khan_2023"
+)]
+
+#Calculate 10-year risk using PREVENT
+data[eligible == 1, hf_risk_30yr := predict_30yr_hf_risk(
+  age_years = age,
+  sex = sex,
+  bp_sys_mmhg = sbp_cap,
+  bmi = bmi_cap_prevent,
+  diabetes = dm,
+  bp_meds = htn_meds_take,
+  chol_total_mgdl = tc_cap,
+  chol_hdl_mgdl = hdl_cap_prevent,
+  statin_meds = statin,
+  smoke_current = smoke_now,
+  egfr = egfr_cap_prevent,
+  equation = "Khan_2023"
+)]
+
+
+
+data[, sdi := NA]
+#Calculate 10-year risk using the full PREVENT equation
+data[eligible == 1, hf_risk_10yr := predict_10yr_hf_risk(
+  age_years = age,
+  sex = sex,
+  bp_sys_mmhg = sbp_cap,
+  bmi = bmi_cap_prevent,
+  diabetes = dm,
+  bp_meds = htn_meds_take,
+  chol_total_mgdl = tc_cap,
+  chol_hdl_mgdl = hdl_cap_prevent,
+  statin_meds = statin,
+  smoke_current = smoke_now,
+  egfr = egfr_cap_prevent,
+  hba1c = hba1c,
+  acr = uacr,
+  sdi = sdi,
+  equation = "Khan_2023",
+  prevent_type = "full"
+)]
+
+#Calculate 30-year risk using the full PREVENT equation
+data[eligible == 1, hf_risk_30yr := predict_30yr_hf_risk(
+  age_years = age,
+  sex = sex,
+  bp_sys_mmhg = sbp_cap,
+  bmi = bmi_cap_prevent,
+  diabetes = dm,
+  bp_meds = htn_meds_take,
+  chol_total_mgdl = tc_cap,
+  chol_hdl_mgdl = hdl_cap_prevent,
+  statin_meds = statin,
+  smoke_current = smoke_now,
+  egfr = egfr_cap_prevent,
+  hba1c = hba1c,
+  acr = uacr,
+  sdi = sdi,
+  equation = "Khan_2023",
+  prevent_type = "full"
+)]
+
+
+#Define CVD
+data[, cvd := fifelse(mi == "yes" | stroke == "yes" | chd == "yes" | angina == "yes" | hf == "yes", 1, 0) %>% convert_10]
+#Define CKD
+data[, high_uacr := fifelse(uacr >30, "yes", "no")]
+data[, low_egfr := fifelse(egfr <60, "yes", "no")]
+data[, ckd := fifelse(uacr > 30 | egfr < 60, 1, 0) %>% convert_10]
+
+
+```
+
+###Simulate treatment effects
+
+```{r}
+
+#Set seed for reproducibility
+set.seed(100)
+
+#Conduct sensitivity analyses assuming 70/90% adherence (in addition to the main 80%)
+adherences <- c(0.7, 0.8, 0.9)
+names(adherences) <- c("seventy", "eighty", "ninety")
+
+#Make draws from a normal distribution
+sglt2_effects <- lapply(adherences,
+                        function(adherence)
+                        rnorm(n = 2000,
+                      mean = log(1 - ((1-0.72)*adherence)),
+                      sd = adherence*(log(0.83) - log(0.61))/3.92
+                      ))
+
+glp1_effects <- lapply(adherences,
+                       function(adherence)
+                       rnorm(n = 2000,
+                      mean = log(1 - ((1-0.79)*adherence)),
+                      sd = adherence*(log(0.96) - log(0.64))/3.92
+                      ))
+
+
+mra_effects <- lapply(adherences,
+                      function(adherence)
+                      rnorm(n = 2000,
+                      mean = log(1 - ((1-0.81)*adherence)),
+                      sd = adherence*(log(0.94) - log(0.7))/3.92
+                      ))
+
+sglt2_glp1_mra_effects <- lapply(1:3,
+                                 function(i)
+                                 sglt2_effects[[i]] + glp1_effects[[i]] + mra_effects[[i]])
+names(sglt2_glp1_mra_effects) <- names(adherences)
+
+```
+
+### Define eligibility
+
+```{r}
+
+data[, mra_eligible := fifelse((egfr >= 25 & potassium <= 5) & #Minimum eGFR and max K
+                               uacr >= 30 & dm == "yes" #DM and CKD
+                               , 1, 0)]
+
+data[, sglt2_eligible := fifelse(egfr >= 20 & #Minimum eGFR 
+                                 (dm == "yes" | #DM
+                                    uacr >= 200) #DKD or CKD with albuminuria
+                                 , 1, 0)]
+
+data[, glp1_eligible := fifelse(egfr >= 15 & #Minimum eGFR
+                                  dm == "yes"
+                                  , 1, 0)]
+
+```
+
+### Set overall inclusion criteria
+
+```{r}
+incl_criteria <- expr(age %between% c(30, 79) & 
+                        cvd == "no" & 
+                        !is.na(hf_risk_10yr)
+                      &
+                        !is.na(glp1_eligible) & !is.na(sglt2_eligible) & !is.na(mra_eligible)
+                      
+                      )
+
+```
+
+### Apply treatment effects
+
+```{r}
+
+
+#Multiply treatment effects by eligiblity
+lapply(sglt2_effects,
+       function(effect)
+       data[incl_criteria %>% eval,  sglt2_eligible %*% t(effect)]) -> sglt2_array
+lapply(glp1_effects,
+       function(effect)
+       data[incl_criteria %>% eval,  glp1_eligible %*% t(effect)]) -> glp1_array
+lapply(mra_effects,
+       function(effect)
+       data[incl_criteria %>% eval,  mra_eligible %*% t(effect)]) -> mra_array
+
+
+
+#Add up treatment effects for combination therapy
+sglt2_glp1_mra_array <- lapply(1:3,
+                                 function(i)
+                                 sglt2_array[[i]] + glp1_array[[i]] + mra_array[[i]])
+names(sglt2_glp1_mra_array) <- names(adherences)
+
+#Treatment effect arrays
+te_arrays <- list(sglt2_array, glp1_array, mra_array, sglt2_glp1_mra_array)
+names(te_arrays) <- c("SGLT-2i", "GLP-1RA", "MRA", "Combination")
+rm(mra_array, sglt2_array, glp1_array, sglt2_glp1_mra_array)
+
+```
+
+## Convert to a survey object
+
+```{r}
+
+#Adjust survey weights to reflect proportion of data from each cycle
+data[survey_cycle == 7, weight := WTMEC2YR * 2/9.2] 
+data[survey_cycle == 8, weight := WTMEC2YR * 2/9.2] 
+data[survey_cycle == 9, weight := WTMEC2YR * 2/9.2] 
+data[survey_cycle == 66, weight := WTMECPRP * 3.2/9.2] 
+data[is.na(weight), weight := 0]
+
+#Make survey object out of x
+sdata <- svydesign(data = data,
+                ids = data$SDMVPSU,
+                strata = data$SDMVSTRA,
+                weights = data$weight,
+                nest = TRUE)
+
+
+#Subset to primary prevention-eligible patients
+subset(sdata, 
+       subset =  eval(incl_criteria)
+         ) -> sdata
+
+```
+
+# Analyze
+
+##HF Risk distribution
+
+###Prep
+
+```{r}
+#Replicate dataset to allow ploting with ggplot2
+sdata$variables[, .(hf_risk = c(hf_risk_10yr, hf_risk_30yr),
+                    n = c(weight, weight),
+                    sex = c(sex, sex),
+                    age = c(age, age),
+                    race_binary = c(race_binary, race_binary),
+                    obesity = c(obesity, obesity),
+                    dm = c(dm, dm),
+                    ckd = c(ckd, ckd),
+                    risk_duration = c("10-year risk of HF", "30-year risk of HF") %>%
+                      rep(each = nrow(sdata$variables))
+                    
+                    )] -> risk_df
+
+risk_expr_list <- list(
+  "Overall" = expr(age > 0),
+  "Aged 65 or above" = expr(age >= 65),
+  "Aged less than 65" = expr(age < 65),
+  "Men" = expr(sex == "male"),
+  "Women" = expr(sex == "female"),
+  "Non-Hispanic White" = expr(race_binary == "Non-Hispanic White"),
+  "Non-Hispanic Black, Hispanic, or other minority" = expr(race_binary == "Non-Hispanic Black, Hispanic, or Other Minority"),
+  "Obesity" = expr(obesity == "yes"),
+  "Diabetes" = expr(dm == "yes"),
+  "CKD" = expr(ckd == "yes")
+) 
+
+
+
+
+```
+
+###Plot
+
+```{r}
+
+
+
+lapply(1:length(risk_expr_list),
+       function(i) {
+#Plot
+ggplot(data = risk_df[risk_expr_list[[i]] %>% eval],
+       aes(
+         y = after_stat(count),
+         weight = n,
+         x = hf_risk,
+         fill = risk_duration
+       )
+       ) +
+  geom_density(binwidth = 0.005,
+                 position = "identity",
+                 color = "black",lwd = 0.5,
+                 alpha = 0.6) +
+    #Scales
+  scale_fill_jama(name = NULL) +
+  scale_y_continuous(name = "Number of US Adults, N",
+                     expand = c(0.01, 0),
+                     labels = function(x) abs(x) %>% comma) +
+   scale_x_continuous(name = "Estimated risk of HF by PREVENT (%)",
+                     breaks = seq(0, 1, 0.05),
+                     expand = c(0.01, 0),
+                     labels = function(x) r1(abs(x)*100)) +
+  #Title
+  ggtitle("US Popoulation Distribution of 10 and 30-year Risk of HF as Estimated by the PREVENT Equation",
+          subtitle = NULL) +
+  #Theme
+  theme_bw() +
+  guides(fill = guide_legend(byrow = TRUE)) +
+  theme(text = element_text(size = 23),
+        plot.title=element_text(face = "bold",hjust = 0.0, size = 16),
+        plot.subtitle = element_text(face = "bold", size = 12, hjust = 0.0, color = "grey45"),
+        axis.text.x = element_text(size = 18, face = "bold"),
+        axis.text.y = element_text(size = 16, face = "bold"),
+        axis.title.x = element_text(size = 20, face = "bold"),
+        axis.title.y = element_text(size = 20, face = "bold"),
+        axis.line = element_line(colour = "black", linewidth = 1.2),
+        plot.margin = margin(0.5, 1, 0.5, 1, "cm"),
+        legend.position = c(0.85, 0.95),
+        legend.key.width = unit(2, "cm"),
+        legend.spacing.y = unit(8, 'lines'),
+        legend.title = element_text(face = "bold"),
+        legend.text = element_text(face = "bold"),
+        legend.background = element_rect(fill = "transparent")
+        ) -> risk_hist_fig
+
+
+ggplot_build(risk_hist_fig) -> o
+o$data[[1]]$ymax %>% max -> max_y
+
+risk_hist_fig +
+    geom_boxplot(inherit.aes = F,
+                 position = position_dodge(width = max_y/20),
+                 aes(x = hf_risk, y = -max_y/30, fill = risk_duration, weight = n),
+                 alpha = 0.5, lwd = 0.3, width = max_y/25,
+                 outlier.color = NA,
+                 show.legend = F)  -> risk_hist_fig
+
+
+#Predicted risks
+ggsave(risk_hist_fig,
+       filename = paste0("Figures/Risk distribution [", names(risk_expr_list)[i], "].pdf"),
+       dpi = 600,
+       width = 16, height = 9
+)
+
+#Return figure
+risk_hist_fig
+}
+) -> risk_hist_figs
+
+names(risk_hist_figs) <- names(risk_expr_list)
+
+
+```
+
+###Collate in 1 figure
+
+####Rescale
+
+```{r}
+rescale_ggplot <-
+  theme(
+    plot.title = element_blank(),
+    plot.subtitle = element_blank(),
+    axis.text.x = element_text(size = rel(0.35), face = "bold"),
+    axis.text.y = element_text(size = rel(0.4), face = "bold"),
+    axis.title.x = element_blank(),
+    axis.title.y = element_text(size = rel(0.4), face = "bold"),
+    axis.line = element_line(colour = "black", linewidth = 0.2),
+    legend.key.width = unit(rel(0.5), "cm"),
+    legend.key.height = unit(rel(0.5), "cm"),
+    legend.text = element_text(size = rel(0.4), face = "bold"),
+    legend.position = "none",
+    legend.box.margin =  margin(t = 0, r = 0, l = 0, b = 0),
+    plot.margin = margin(0.5, 1, 0.5, 1, "cm")
+  )
+
+
+#Insert a line for 3 panel grid
+grid_3by3 <- function(width) {
+  # horizontal lines at y = 1/3 and 2/3
+  y_h <- c(1/3, 1/3, 2/3, 2/3) + 0.025
+  x_h <- c(0,   1,   0,   1)
+  id_h <- c(1, 1, 2, 2)
+  
+  # vertical lines at x = 1/3 and 2/3
+  x_v <- c(1/3, 1/3, 2/3, 2/3)
+  y_v <- c(0,   1,   0,   1)
+  id_v <- c(3, 3, 4, 4)
+  
+  grid.polygon(
+    x = c(x_h, x_v),
+    y = c(y_h, y_v),
+    id = c(id_h, id_v),
+    gp = gpar(lwd = width)
+  )
+}
+
+```
+
+####Plot
+
+```{r}
+
+#HF
+risk_sg_labels <- names(risk_hist_figs)[-1] %>% paste0("  [", LETTERS[1:length(risk_hist_figs) - 1], "]", "  ", .)
+library(ggpubr)
+ggarrange(risk_hist_figs$`Aged 65 or above`  + rescale_ggplot,
+          risk_hist_figs$`Aged less than 65` + rescale_ggplot, 
+          risk_hist_figs$Men + rescale_ggplot,
+          risk_hist_figs$Women + rescale_ggplot,
+          risk_hist_figs$`Non-Hispanic Black, Hispanic, or other minority` + rescale_ggplot,
+          risk_hist_figs$`Non-Hispanic White` + rescale_ggplot,
+          risk_hist_figs$Obesity + rescale_ggplot,
+          risk_hist_figs$Diabetes + rescale_ggplot,
+          risk_hist_figs$CKD + rescale_ggplot,
+          labels = risk_sg_labels,
+          ncol = 3, nrow = 3,
+          common.legend = T,
+          legend = "bottom",
+          font.label = list(size = 12),
+          hjust = 0)
+
+grid_3by3(width = 3)
+risk_hist_figs_sgs <- grid.grab()
+ggsave(risk_hist_figs_sgs,
+       filename = paste0("Figures/Figure 1.pdf"),
+       width = 16,
+       height = 9,
+       dpi = 600)
+
+
+```
+
+
+## HF Risk reduction
+
+### Bootstrap replicates
+
+```{r}
+library(svrep)
+#Create 500 bootstraps to account for sampling uncertainty
+sdata_rep <- as_bootstrap_design(sdata,
+                                 type = "Rao-Wu-Yue-Beaumont",
+                                 replicates = 500)
+
+```
+
+### 10-year incidence
+
+#### Modify exp list
+
+```{r}
+risk_expr_list_10yr <- list(
+  "Overall" = expr(age > 0),
+  "Aged 65 or above" = expr(age >= 65),
+  "Aged less than 65" = expr(age < 65),
+  "Men" = expr(sex == "male"),
+  "Women" = expr(sex == "female"),
+  "Non-Hispanic White" = expr(race_binary == "Non-Hispanic White"),
+  "Non-Hispanic Black, Hispanic, or Other Minority" = expr(race_binary == "Non-Hispanic Black, Hispanic, or Other Minority"),
+  "Diabetes" = expr(dm == "yes"),
+  "CKD" = expr(ckd == "yes"),
+  "Obesity" = expr(obesity == "yes")
+  # "5% or more by PREVENT" = expr(hf_risk_10yr >= 0.05),
+  # "7.5% or more by PREVENT" = expr(hf_risk_10yr >= 0.075),
+  # "10% or more by PREVENT" = expr(hf_risk_10yr >= 0.1),
+  # "15% or more by PREVENT" = expr(hf_risk_10yr >= 0.15)
+) 
+
+
+```
+
+#### Loop
+
+```{r}
+
+#Loop over subgroups to obtain estimated reductions in HF
+lapply(1:length(risk_expr_list_10yr),
+       function(i) {
+         
+         #Extract replicate weights for desired subset
+         weights_rep <- weights(sdata_rep %>% subset(eval(risk_expr_list_10yr[[i]])),
+                                type = "analysis")
+         
+         #Extract row indices
+         row_indices <- sdata$variables[, which(eval(risk_expr_list_10yr[[i]]))]
+         
+         
+         #Get baseline_inc
+         baseline_inc <- sdata$variables[row_indices,  (hf_risk_10yr %*% weights_rep)]
+         
+#Loop treatment effects over potential treatments
+lapply(names(adherences),
+       function(adherence) {
+         
+         lapply(1:length(te_arrays),
+       function(i) {
+  
+         #Estimate incidence
+         sdata$variables[row_indices,  t(weights_rep * hf_risk_10yr) 
+                  %*%
+                    (te_arrays[[i]][[adherence]][row_indices,] %>% exp)] -> inc
+  
+         
+         #Calculate difference from baseline
+         lapply(1:nrow(inc), function(i) inc[i, ] - baseline_inc[i]) %>%
+           unlist -> abs_diff
+         
+       #Collate incidence and difference in a vector
+         data.table(inc %>% mean_ci, abs_diff %>% mean_ci, 
+                    names(te_arrays)[i], adherence)
+         
+       }
+  
+)}
+       )  -> hf_inc_10yr
+
+hf_inc_10yr <- lapply(hf_inc_10yr, rbindlist) %>% rbindlist
+
+#Bind to baseline future incidence
+rbind(baseline_inc %>% mean_ci,
+      hf_inc_10yr,
+      use.names = F,
+      fill = T
+) -> hf_inc_10yr
+
+#Name columns
+setnames(hf_inc_10yr, new = c("pe", "lci", "uci",
+                              "adiff_pe", "adiff_lci", "adiff_uci",
+                              "te", "adherence"
+                              ))
+
+#Create PE/CI
+hf_inc_10yr[, pe_ci := make_pe_ci_mil(pe, lci, uci)]
+hf_inc_10yr[, adiff_pe_ci := make_pe_ci(adiff_pe, adiff_lci, adiff_uci, 0)]
+
+#Create subgroup column
+hf_inc_10yr[, sg := names(risk_expr_list_10yr)[i]]
+
+hf_inc_10yr[, n_eligible_pe := c(NA,
+  rep(
+  c(sdata$variables[row_indices, t(weights_rep * sglt2_eligible)] %>% rowSums %>% mean,
+  sdata$variables[row_indices, t(weights_rep * glp1_eligible)] %>% rowSums %>% mean, 
+  sdata$variables[row_indices, t(weights_rep * mra_eligible)] %>% rowSums %>% mean,
+  NA),
+  times = 3))
+  ]
+
+hf_inc_10yr[, n_eligible_lci := c(NA,
+  rep(
+  c(sdata$variables[row_indices, t(weights_rep * sglt2_eligible)] %>% rowSums %>% quantile(0.025),
+  sdata$variables[row_indices, t(weights_rep * glp1_eligible)] %>% rowSums %>% quantile(0.025), 
+  sdata$variables[row_indices, t(weights_rep * mra_eligible)] %>% rowSums %>% quantile(0.025),
+  NA),
+  times = 3))
+  ]
+
+hf_inc_10yr[, n_eligible_uci := c(NA,
+  rep(
+  c(sdata$variables[row_indices, t(weights_rep * sglt2_eligible)] %>% rowSums %>% quantile(0.975),
+  sdata$variables[row_indices, t(weights_rep * glp1_eligible)] %>% rowSums %>% quantile(0.975), 
+  sdata$variables[row_indices, t(weights_rep * mra_eligible)] %>% rowSums %>% quantile(0.975),
+  NA),
+  times = 3))]
+
+hf_inc_10yr[, n_eligible_pe_ci := make_pe_ci_mil(n_eligible_pe, n_eligible_lci, n_eligible_uci)]
+
+         
+       }
+       ) -> hf_inc_10yr
+
+names(hf_inc_10yr) <- names(risk_expr_list_10yr)
+lapply(hf_inc_10yr, function(df) df[is.na(te), te := "No treatment"])
+
+#Round reductions to 1000s
+lapply(hf_inc_10yr,
+       function(df)
+       df[, adiff_pe_ci := make_pe_ci(adiff_pe, adiff_lci, adiff_uci, -3)])
+
+```
+
+###30-year incidence
+
+#### Modify exp list
+
+```{r}
+risk_expr_list_30yr <- risk_expr_list_10yr
+
+
+```
+
+#### Loop
+
+```{r}
+
+#Loop over subgroups to obtain estimated reductions in HF
+lapply(1:length(risk_expr_list_30yr),
+       function(i) {
+         
+         #Extract replicate weights for desired subset
+         weights_rep <- weights(sdata_rep %>% subset(eval(risk_expr_list_30yr[[i]])),
+                                type = "analysis")
+         
+         #Extract row indices
+         row_indices <- sdata$variables[, which(eval(risk_expr_list_30yr[[i]]))]
+         
+         
+         #Get baseline_inc
+         baseline_inc <- sdata$variables[row_indices,  (hf_risk_30yr %*% weights_rep)]
+         
+         #Loop treatment effects over potential treatments
+         lapply(names(adherences),
+                function(adherence) {
+                  
+                  lapply(1:length(te_arrays),
+                         function(i) {
+                           
+                           #Estimate incidence
+                           sdata$variables[row_indices,  t(weights_rep * hf_risk_30yr) 
+                                           %*%
+                                             (te_arrays[[i]][[adherence]][row_indices,] %>% exp)] -> inc
+                           
+                           
+                           #Calculate difference from baseline
+                           lapply(1:nrow(inc), function(i) inc[i, ] - baseline_inc[i]) %>%
+                             unlist -> abs_diff
+                           
+                           #Collate incidence and difference in a vector
+                           data.table(inc %>% mean_ci, abs_diff %>% mean_ci, 
+                                      names(te_arrays)[i], adherence)
+                           
+                         }
+                         
+                  )}
+         )  -> hf_inc_30yr
+         
+         hf_inc_30yr <- lapply(hf_inc_30yr, rbindlist) %>% rbindlist
+         
+         #Bind to baseline future incidence
+         rbind(baseline_inc %>% mean_ci,
+               hf_inc_30yr,
+               use.names = F,
+               fill = T
+         ) -> hf_inc_30yr
+         
+         #Name columns
+         setnames(hf_inc_30yr, new = c("pe", "lci", "uci",
+                                       "adiff_pe", "adiff_lci", "adiff_uci",
+                                       "te", "adherence"
+         ))
+         
+         #Create PE/CI
+         hf_inc_30yr[, pe_ci := make_pe_ci_mil(pe, lci, uci)]
+         hf_inc_30yr[, adiff_pe_ci := make_pe_ci(adiff_pe, adiff_lci, adiff_uci, 0)]
+         
+         #Create subgroup column
+         hf_inc_30yr[, sg := names(risk_expr_list_30yr)[i]]
+         
+         hf_inc_30yr[, n_eligible_pe := c(NA,
+                                          rep(
+                                            c(svytotal(x = ~ sglt2_eligible == 1, sdata %>% subset(eval(risk_expr_list_30yr[[i]])))[2], 
+                                              svytotal(x = ~ glp1_eligible == 1, sdata %>% subset(eval(risk_expr_list_30yr[[i]])))[2], 
+                                              svytotal(x = ~ mra_eligible == 1, sdata %>% subset(eval(risk_expr_list_30yr[[i]])))[2],
+                                              NA),
+                                            times = 3))
+         ]
+         
+         hf_inc_30yr[, n_eligible_lci := c(NA,
+                                           rep(
+                                             c(confint(svytotal(x = ~ sglt2_eligible == 1, sdata %>% subset(eval(risk_expr_list_30yr[[i]]))))[2],
+                                               confint(svytotal(x = ~ glp1_eligible == 1, sdata %>% subset(eval(risk_expr_list_30yr[[i]]))))[2], 
+                                               confint(svytotal(x = ~ mra_eligible == 1, sdata %>% subset(eval(risk_expr_list_30yr[[i]]))))[2],
+                                               NA),
+                                             times = 3))
+         ]
+         
+         hf_inc_30yr[, n_eligible_uci := c(NA,
+                                           rep(
+                                             c(confint(svytotal(x = ~ sglt2_eligible == 1, sdata %>% subset(eval(risk_expr_list_30yr[[i]]))))[4], 
+                                               confint(svytotal(x = ~ glp1_eligible == 1, sdata %>% subset(eval(risk_expr_list_30yr[[i]]))))[4], 
+                                               confint(svytotal(x = ~ mra_eligible == 1, sdata %>% subset(eval(risk_expr_list_30yr[[i]]))))[4],
+                                               NA),
+                                             times = 3))]
+         
+         hf_inc_30yr[, n_eligible_pe_ci := make_pe_ci_mil(n_eligible_pe, n_eligible_lci, n_eligible_uci)]
+         
+         
+       }
+) -> hf_inc_30yr
+
+names(hf_inc_30yr) <- names(risk_expr_list_30yr)
+#Label the no treatment rows
+lapply(hf_inc_30yr, function(df) df[is.na(te), te := "No treatment"])
+
+#Round reductions to 1000s
+lapply(hf_inc_30yr,
+       function(df)
+       df[, adiff_pe_ci := make_pe_ci(adiff_pe, adiff_lci, adiff_uci, -3)])
+
+```
+
+### Tabulate
+
+```{r}
+#Bind 10-year and 30-year together
+cbind(
+  rbindlist(hf_inc_10yr)[, .(sg, te, n_eligible_pe_ci, pe_ci, adiff_pe_ci, adherence)],
+  rbindlist(hf_inc_30yr)[, .(pe_ci_30yr = pe_ci, 
+                             adiff_pe_ci_30yr = adiff_pe_ci)]
+) -> hf_inc_df
+hf_inc_df[te == "No treatment", let(adiff_pe_ci = "---",
+                               adiff_pe_ci_30yr = "---")]
+hf_inc_df[te %in% c("No treatment", "Combination"),
+          let(n_eligible_pe_ci = "---")]
+
+
+
+#Create table titles names for different adherence degrees
+c("Supplementary Table 3. Incidence of Heart Failure Over 10 and 30 Years Under Different Cardiometabolic Treatment Strategies (assuming 70% adherence).",
+  "Table 2. Incidence of Heart Failure Over 10 and 30 Years Under Different Cardiometabolic Treatment Strategies.",
+"Supplementary Table 4. Incidence of Heart Failure Over 10 and 30 Years Under Different Cardiometabolic Treatment Strategies (assuming 90% adherence).") -> table_titles
+c("Supplementary Table 3", "Table 2",  "Supplementary Table 4") -> table_names
+hf_inc_tables <- list(
+  "adherence" = adherences, "title" = table_titles, "name" = table_names
+)
+
+#Loop
+lapply(1:length(hf_inc_tables[[1]]),
+      function(i) {
+        hf_inc_df[adherence == names(hf_inc_tables$adherence[i]) | te == "No treatment"] %>%
+  rename(Subgroup = sg,
+         `Treatment` = te,
+         `Number of eligible persons (95% CI), in millions` = n_eligible_pe_ci,
+         `Incidence (95% CI), in millions` = pe_ci,
+         `New-onset HF averted (95% CI)` = adiff_pe_ci,
+         `Incidence (95% CI), in millions ` = pe_ci_30yr,
+         `New-onset HF averted (95% CI) ` = adiff_pe_ci_30yr) %>%
+  select(- adherence) %>%
+  flextable %>%
+  merge_v(j = 1) %>%
+  add_header_row(values = c("", "10-year incidence", "30-year incidence"),
+                 colwidths = c(3, 2, 2)) %>%
+          #Format
+  bold(j = 1) %>%
+  bold(part = "header") %>%
+  border_inner %>% border_outer %>%
+  width(width = 1.5) %>%
+  fontsize(size = 9, part = "all") %>% 
+          #title
+  set_caption(as_paragraph(as_chunk(hf_inc_tables$title[i], 
+                                    props = fp_text(font.family = "Arial",
+                                                    bold = T,
+                                                    font.size = 9))),
+              align_with_table = F) %>%
+          #Footnote
+  footnote(part = "body", i = 5, j = 2, ref_symbols = "a",
+           value = as_paragraph(paste0("a For combination therapy, patients received all medications they were eligible for (0 to 3) as outlined in the Methods. A total of ", sdata$variables[(sglt2_eligible + mra_eligible + glp1_eligible) == 3, sum(weight) %>% tomil], " million would qualify for triple-therapy."))) %>%
+  add_footer_lines("SGLT-2i: Sodium-glucose cotransporter 2 inhibitor; GLP-1RA: Glucagon-like peptide receptor 1 agonist; MRA: Mineralocorticoid receptor antagonist")
+  # save_as_docx(path = paste0("Tables/", hf_inc_tables$name[i], ".docx"))
+        
+      } 
+       
+       ) -> hf_inc_fts
+
+#Merge tables together
+read_docx() %>%
+   body_add_flextable(hf_inc_fts[[2]]) %>%
+  body_add_break(pos = "after") %>%
+  body_add_flextable(hf_inc_fts[[1]]) %>%
+  body_add_break(pos = "after") %>%
+  body_add_flextable(hf_inc_fts[[3]]) -> hf_inc_fts
+
+#Widen pages
+body_end_block_section(hf_inc_fts, value = block_section(
+  prop_section(page_size = page_size(width = 12)
+  )
+))
+  
+  print(hf_inc_fts, target = "Tables/Table 2 and Supplementary Tables 3-4.docx")
+
+
+```
+
+## Risk-based
+
+### Estimate
+
+```{r}
+
+
+as.list(parse(text = paste0("hf_risk_10yr >= ", seq(0, 0.2, 0.01)))) -> incl_prevent
+names(incl_prevent) <-  paste0("threshold_", seq(0, 0.2, 0.01))
+
+lapply(names(adherences),
+       function(adherence) 
+       {
+         
+       
+lapply(1:length(incl_prevent),
+       function(i)
+        {
+         
+         #Create inclusion criteria
+incl <-  as.expression(incl_prevent[[i]])
+
+
+#Extract replicate weights for desired subset
+         weights_rep <- weights(sdata_rep %>% subset(incl %>% eval),
+                                type = "analysis")
+
+#Estimate incidence
+#Post-drug
+sdata$variables[eval(incl), 
+                 t(weights_rep * hf_risk_10yr) 
+                                 %*%
+                exp((I(glp1_eligible) %*% t(glp1_effects[[adherence]])) + 
+                      (I(sglt2_eligible) %*% t(sglt2_effects[[adherence]])) + 
+                      (I(mra_eligible) %*% t(mra_effects[[adherence]])))
+                ] -> new_inc
+
+sdata$variables[eval(incl), 
+                 t(weights_rep * hf_risk_10yr)] %>% rowSums -> baseline_inc
+
+ #Calculate difference from baseline
+                  lapply(1:nrow(new_inc), function(i) new_inc[i, ] - baseline_inc[i]) %>%
+                    unlist -> abs_diff
+                  abs_diff %>% mean_ci %>% data.table -> diff_df
+                  
+                  #Name columns
+setnames(diff_df, c("pe", "lci", "uci"))  
+
+#Obtain reductions attributable to each drug (used individually; remember that multiplicative risk reductions will not add up)
+#SGLT-2
+sdata$variables[eval(incl), 
+                t(weights_rep * hf_risk_10yr) 
+                %*%
+                  (exp((I(sglt2_eligible) %*% t(sglt2_effects[[adherence]]))) - 1)
+                   ] -> sglt2_diff
+
+diff_df[, c("pe_sglt2", "lci_sglt2", "uci_sglt2") :=
+          .(mean(sglt2_diff),
+            quantile(sglt2_diff, 0.025),
+            quantile(sglt2_diff, 0.975))]
+
+#GLP-1
+sdata$variables[eval(incl), 
+                t(weights_rep * hf_risk_10yr) 
+                %*%
+                  (exp((I(glp1_eligible) %*% t(glp1_effects[[adherence]])))  - 1)
+] -> glp1_diff
+
+diff_df[, c("pe_glp1", "lci_glp1", "uci_glp1") :=
+          .(mean(glp1_diff),
+            quantile(glp1_diff, 0.025),
+            quantile(glp1_diff, 0.975))]
+
+#MRA
+sdata$variables[eval(incl), 
+                t(weights_rep * hf_risk_10yr) 
+                %*%
+                  (exp((I(mra_eligible) %*% t(mra_effects[[adherence]]))) - 1)
+                   ] -> mra_diff
+
+diff_df[, c("pe_mra", "lci_mra", "uci_mra") :=
+          .(mean(mra_diff),
+            quantile(mra_diff, 0.025),
+            quantile(mra_diff, 0.975))]
+
+#Reductions attributable to each possible combination
+#SGLT-2 only
+sdata$variables[eval(incl), 
+                t(weights_rep * hf_risk_10yr) 
+                %*%
+                  (exp((I(sglt2_eligible * (!glp1_eligible & !mra_eligible)) %*% t(sglt2_effects[[adherence]]))) - 1)
+] -> sglt2_only_diff
+
+diff_df[, c("pe_sglt2_only", "lci_sglt2_only", "uci_sglt2_only") :=
+          .(mean(sglt2_only_diff),
+            quantile(sglt2_only_diff, 0.025),
+            quantile(sglt2_only_diff, 0.975))]
+
+# GLP1 only
+sdata$variables[eval(incl), 
+                t(weights_rep * hf_risk_10yr) 
+                %*%
+                  (exp((I(glp1_eligible * (!sglt2_eligible & !mra_eligible)) %*% t(glp1_effects[[adherence]]))) - 1)
+] -> glp1_only_diff
+
+diff_df[, c("pe_glp1_only", "lci_glp1_only", "uci_glp1_only") :=
+          .(mean(glp1_only_diff),
+            quantile(glp1_only_diff, 0.025),
+            quantile(glp1_only_diff, 0.975))]
+
+# MRA only
+sdata$variables[eval(incl), 
+                t(weights_rep * hf_risk_10yr) 
+                %*%
+                  (exp((I(mra_eligible * (!glp1_eligible & !sglt2_eligible)) %*% t(mra_effects[[adherence]]))) - 1)
+] -> mra_only_diff
+
+diff_df[, c("pe_mra_only", "lci_mra_only", "uci_mra_only") :=
+          .(mean(mra_only_diff),
+            quantile(mra_only_diff, 0.025),
+            quantile(mra_only_diff, 0.975))]
+
+# SGLT-2 + GLP-1
+sdata$variables[eval(incl), 
+                t(weights_rep * hf_risk_10yr) 
+                %*%
+                  (exp((I(glp1_eligible & sglt2_eligible & !mra_eligible) %*% t(glp1_effects[[adherence]] + sglt2_effects[[adherence]]))) - 1)
+] -> sglt2_glp1_diff
+
+diff_df[, c("pe_sglt2_glp1", "lci_sglt2_glp1", "uci_sglt2_glp1") :=
+          .(mean(sglt2_glp1_diff),
+            quantile(sglt2_glp1_diff, 0.025),
+            quantile(sglt2_glp1_diff, 0.975))]
+
+# GLP1 + MRA
+sdata$variables[eval(incl), 
+                t(weights_rep * hf_risk_10yr) 
+                %*%
+                  (exp((I(glp1_eligible & mra_eligible & !sglt2_eligible) %*% t(glp1_effects[[adherence]] + mra_effects[[adherence]]))) - 1)
+] -> glp1_mra_diff
+
+diff_df[, c("pe_glp1_mra", "lci_glp1_mra", "uci_glp1_mra") :=
+          .(mean(glp1_mra_diff),
+            quantile(glp1_mra_diff, 0.025),
+            quantile(glp1_mra_diff, 0.975))]
+
+# SGLT2 + MRA
+sdata$variables[eval(incl), 
+                t(weights_rep * hf_risk_10yr) 
+                %*%
+                  (exp((I(sglt2_eligible & mra_eligible & !glp1_eligible) %*% t(sglt2_effects[[adherence]] + mra_effects[[adherence]]))) - 1)
+] -> sglt2_mra_diff
+
+diff_df[, c("pe_sglt2_mra", "lci_sglt2_mra", "uci_sglt2_mra") :=
+          .(mean(sglt2_mra_diff),
+            quantile(sglt2_mra_diff, 0.025),
+            quantile(sglt2_mra_diff, 0.975))]
+
+# GLP1 + SGLT2 + MRA
+sdata$variables[eval(incl), 
+                t(weights_rep * hf_risk_10yr) 
+                %*%
+                  (exp((I(glp1_eligible & sglt2_eligible & mra_eligible) %*% t(glp1_effects[[adherence]] + sglt2_effects[[adherence]] + mra_effects[[adherence]]))) - 1)
+] -> triple_diff
+
+diff_df[, c("pe_triple", "lci_triple", "uci_triple") :=
+          .(mean(triple_diff),
+            quantile(triple_diff, 0.025),
+            quantile(triple_diff, 0.975))]
+
+lapply(list(triple_diff, sglt2_mra_diff, glp1_mra_diff, sglt2_glp1_diff, sglt2_only_diff, glp1_only_diff, mra_only_diff), 
+       mean) %>% unlist %>% sum
+
+
+
+
+#Reductions by indication
+#DM and CKD
+sdata$variables[eval(incl) & dm == "yes" & ckd == "yes", 
+                t(weights(sdata_rep %>% subset(incl %>% eval & dm == "yes" & ckd == "yes"),
+                          type = "analysis") * hf_risk_10yr) 
+                %*%
+                  (exp((I(glp1_eligible) %*% t(glp1_effects[[adherence]])) + 
+                        (I(sglt2_eligible) %*% t(sglt2_effects[[adherence]])) + 
+                        (I(mra_eligible) %*% t(mra_effects[[adherence]])) ) - 1)
+] -> dm_ckd_diff 
+
+diff_df[, c("pe_dm_ckd", "lci_dm_ckd", "uci_dm_ckd") :=
+          .(mean(dm_ckd_diff),
+            quantile(dm_ckd_diff, 0.025),
+            quantile(dm_ckd_diff, 0.975))]
+
+#DM
+sdata$variables[eval(incl) & dm == "yes" & ckd == "no", 
+                t(weights(sdata_rep %>% subset(incl %>% eval & dm == "yes" & ckd == "no"),
+                          type = "analysis") * hf_risk_10yr) 
+                %*%
+                  (exp((I(glp1_eligible) %*% t(glp1_effects[[adherence]])) + 
+                         (I(sglt2_eligible) %*% t(sglt2_effects[[adherence]])) + 
+                         (I(mra_eligible) %*% t(mra_effects[[adherence]])) ) - 1)
+] -> dm_diff 
+
+diff_df[, c("pe_dm", "lci_dm", "uci_dm") :=
+          .(mean(dm_diff),
+            quantile(dm_diff, 0.025),
+            quantile(dm_diff, 0.975))]
+
+
+#CKD
+sdata$variables[eval(incl) & dm == "no" & ckd == "yes", 
+                t(weights(sdata_rep %>% subset(incl %>% eval & dm == "no" & ckd == "yes"),
+                          type = "analysis") * hf_risk_10yr) 
+                %*%
+                  (exp((I(glp1_eligible) %*% t(glp1_effects[[adherence]])) + 
+                         (I(sglt2_eligible) %*% t(sglt2_effects[[adherence]])) + 
+                         (I(mra_eligible) %*% t(mra_effects[[adherence]])) ) - 1)
+] -> ckd_diff 
+
+diff_df[, c("pe_ckd", "lci_ckd", "uci_ckd") :=
+          .(mean(ckd_diff),
+            quantile(ckd_diff, 0.025),
+            quantile(ckd_diff, 0.975))]
+
+
+#Create threshold column
+diff_df[, threshold := names(incl_prevent)[i] %>% str_remove("threshold_")]
+
+
+#Get N of ppl eligible for at least 1 drug
+sdata$variables[eval(incl), t(weights_rep * pmax(glp1_eligible, mra_eligible, sglt2_eligible))] %>% rowSums -> eligible_n
+lapply(1:nrow(new_inc), function(i)  eligible_n[i] / matrix(-abs_diff, nrow = 500, ncol = 2000)[i, ]) %>% unlist -> nnt
+
+
+#Create total N of people
+svytotal(~ eval(incl), sdata, na.rm=T) -> n
+diff_df[, n_pe := n[2]]
+diff_df[, n_lci := confint(n)[2, "2.5 %"]]
+diff_df[, n_uci := confint(n)[2, "97.5 %"]]
+
+#SGLT-2
+diff_df[, n_pe_sglt2 := sdata$variables[eval(incl), t(weights_rep * sglt2_eligible)] %>% rowSums %>% mean]
+diff_df[, n_lci_sglt2 := sdata$variables[eval(incl), t(weights_rep * sglt2_eligible)] %>% rowSums %>% quantile(0.025)]
+diff_df[, n_uci_sglt2 := sdata$variables[eval(incl), t(weights_rep * sglt2_eligible)] %>% rowSums %>% quantile(0.975)]
+
+
+
+
+
+#Total N
+#GLP-1
+diff_df[, n_pe_glp1 := sdata$variables[eval(incl), t(weights_rep * glp1_eligible)] %>% rowSums %>% mean]
+diff_df[, n_lci_glp1 := sdata$variables[eval(incl), t(weights_rep * glp1_eligible)] %>% rowSums %>% quantile(0.025)]
+diff_df[, n_uci_glp1 := sdata$variables[eval(incl), t(weights_rep * glp1_eligible)] %>% rowSums %>% quantile(0.975)]
+
+#MRA
+diff_df[, n_pe_mra := sdata$variables[eval(incl), t(weights_rep * mra_eligible)] %>% rowSums %>% mean]
+diff_df[, n_lci_mra := sdata$variables[eval(incl), t(weights_rep * mra_eligible)] %>% rowSums %>% quantile(0.025)]
+diff_df[, n_uci_mra := sdata$variables[eval(incl), t(weights_rep * mra_eligible)] %>% rowSums %>% quantile(0.975)]
+
+#Any
+diff_df[, n_pe_any := eligible_n %>% mean]
+diff_df[, n_lci_any := eligible_n %>% quantile(0.025)]
+diff_df[, n_uci_any := eligible_n %>% quantile(0.975)]
+
+
+
+#NNT
+diff_df[, nnt_pe := nnt %>% mean]
+diff_df[, nnt_lci := nnt %>% quantile(0.025)]
+diff_df[, nnt_uci := nnt %>% quantile(0.975)]
+
+
+#N eligible for monotherapy only:
+diff_df[, n_pe_sglt2_only := sdata$variables[eval(incl), t(weights_rep * sglt2_eligible * (!glp1_eligible & !mra_eligible))] %>% rowSums %>% mean]
+diff_df[, n_lci_sglt2_only := sdata$variables[eval(incl), t(weights_rep * sglt2_eligible * (!glp1_eligible & !mra_eligible))] %>% rowSums %>% quantile(0.025)]
+diff_df[, n_uci_sglt2_only := sdata$variables[eval(incl), t(weights_rep * sglt2_eligible * (!glp1_eligible & !mra_eligible))] %>% rowSums %>% quantile(0.975)]
+
+diff_df[, n_pe_glp1_only := sdata$variables[eval(incl), t(weights_rep * glp1_eligible * (!sglt2_eligible & !mra_eligible))] %>% rowSums %>% mean]
+diff_df[, n_lci_glp1_only := sdata$variables[eval(incl), t(weights_rep * glp1_eligible * (!sglt2_eligible & !mra_eligible))] %>% rowSums %>% quantile(0.025)]
+diff_df[, n_uci_glp1_only := sdata$variables[eval(incl), t(weights_rep * glp1_eligible * (!sglt2_eligible & !mra_eligible))] %>% rowSums %>% quantile(0.975)]
+
+diff_df[, n_pe_mra_only := sdata$variables[eval(incl), t(weights_rep * mra_eligible * (!sglt2_eligible & !glp1_eligible))] %>% rowSums %>% mean]
+diff_df[, n_lci_mra_only := sdata$variables[eval(incl), t(weights_rep * mra_eligible * (!sglt2_eligible & !glp1_eligible))] %>% rowSums %>% quantile(0.025)]
+diff_df[, n_uci_mra_only := sdata$variables[eval(incl), t(weights_rep * mra_eligible * (!sglt2_eligible & !glp1_eligible))] %>% rowSums %>% quantile(0.975)]
+
+#Double therapy
+diff_df[, n_pe_sglt2_glp1 := sdata$variables[eval(incl), t(weights_rep * sglt2_eligible * glp1_eligible * !(mra_eligible) )] %>% rowSums %>% mean]
+diff_df[, n_lci_sglt2_glp1 := sdata$variables[eval(incl), t(weights_rep * sglt2_eligible * glp1_eligible * !(mra_eligible))] %>% rowSums %>% quantile(0.025)]
+diff_df[, n_uci_sglt2_glp1 := sdata$variables[eval(incl), t(weights_rep * sglt2_eligible * glp1_eligible * !(mra_eligible))] %>% rowSums %>% quantile(0.975)]
+
+diff_df[, n_pe_glp1_mra := sdata$variables[eval(incl), t(weights_rep * glp1_eligible * mra_eligible * !(sglt2_eligible))] %>% rowSums %>% mean]
+diff_df[, n_lci_glp1_mra := sdata$variables[eval(incl), t(weights_rep * glp1_eligible * mra_eligible * !(sglt2_eligible))] %>% rowSums %>% quantile(0.025)]
+diff_df[, n_uci_glp1_mra := sdata$variables[eval(incl), t(weights_rep * glp1_eligible * mra_eligible * !(sglt2_eligible))] %>% rowSums %>% quantile(0.975)]
+
+diff_df[, n_pe_sglt2_mra := sdata$variables[eval(incl), t(weights_rep * sglt2_eligible * mra_eligible * !(glp1_eligible))] %>% rowSums %>% mean]
+diff_df[, n_lci_sglt2_mra := sdata$variables[eval(incl), t(weights_rep * sglt2_eligible * mra_eligible * !(glp1_eligible))] %>% rowSums %>% quantile(0.025)]
+diff_df[, n_uci_sglt2_mra := sdata$variables[eval(incl), t(weights_rep * sglt2_eligible * mra_eligible * !(glp1_eligible))] %>% rowSums %>% quantile(0.975)]
+
+
+#N eligible for triple:
+diff_df[, n_pe_triple := sdata$variables[eval(incl), t(weights_rep * sglt2_eligible * glp1_eligible * mra_eligible)] %>% rowSums %>% mean]
+diff_df[, n_lci_triple := sdata$variables[eval(incl), t(weights_rep * sglt2_eligible * glp1_eligible * mra_eligible)] %>% rowSums %>% quantile(0.025)]
+diff_df[, n_uci_triple := sdata$variables[eval(incl), t(weights_rep * sglt2_eligible * glp1_eligible * mra_eligible)] %>% rowSums %>% quantile(0.975)]
+
+
+#N eligible by condition
+#DM
+diff_df[, n_pe_dm := sdata$variables[eval(incl), t(weights_rep * I(dm == "yes" & ckd == "no") * (sglt2_eligible + glp1_eligible + mra_eligible > 0) )] %>% rowSums %>% mean]
+diff_df[, n_lci_dm := sdata$variables[eval(incl), t(weights_rep * I(dm == "yes" & ckd == "no")* (sglt2_eligible + glp1_eligible + mra_eligible > 0))] %>% rowSums %>% quantile(0.025)]
+diff_df[, n_uci_dm := sdata$variables[eval(incl), t(weights_rep * I(dm == "yes" & ckd == "no")* (sglt2_eligible + glp1_eligible + mra_eligible > 0))] %>% rowSums %>% quantile(0.975)]
+
+#CKD
+diff_df[, n_pe_ckd := sdata$variables[eval(incl), t(weights_rep * I(dm == "no" & ckd == "yes")* (sglt2_eligible + glp1_eligible + mra_eligible > 0))] %>% rowSums %>% mean]
+diff_df[, n_lci_ckd := sdata$variables[eval(incl), t(weights_rep * I(dm == "no" & ckd == "yes")* (sglt2_eligible + glp1_eligible + mra_eligible > 0))] %>% rowSums %>% quantile(0.025)]
+diff_df[, n_uci_ckd := sdata$variables[eval(incl), t(weights_rep * I(dm == "no" & ckd == "yes")* (sglt2_eligible + glp1_eligible + mra_eligible > 0))] %>% rowSums %>% quantile(0.975)]
+
+#DKD
+diff_df[, n_pe_dm_ckd := sdata$variables[eval(incl), t(weights_rep * I(dm == "yes" & ckd == "yes")* (sglt2_eligible + glp1_eligible + mra_eligible > 0))] %>% rowSums %>% mean]
+diff_df[, n_lci_dm_ckd := sdata$variables[eval(incl), t(weights_rep * I(dm == "yes" & ckd == "yes")* (sglt2_eligible + glp1_eligible + mra_eligible > 0))] %>% rowSums %>% quantile(0.025)]
+diff_df[, n_uci_dm_ckd := sdata$variables[eval(incl), t(weights_rep * I(dm == "yes" & ckd == "yes")* (sglt2_eligible + glp1_eligible + mra_eligible > 0))] %>% rowSums %>% quantile(0.975)]
+
+
+
+
+#Create adherence column
+diff_df[, adherence := adherence]
+}) }
+       ) -> diff_prevent
+
+#Bind together
+diff_prevent <- lapply(diff_prevent, rbindlist) %>% rbindlist
+
+#Create PE/CI column
+#Reductions
+diff_prevent[, pe_ci := make_pe_ci(pe, lci, uci, round_n = -3)]
+diff_prevent[, sglt2_pe_ci := make_pe_ci(pe_sglt2, lci_sglt2, uci_sglt2, round_n = -3)]
+diff_prevent[, glp1_pe_ci := make_pe_ci(pe_glp1, lci_glp1, uci_glp1, round_n = -3)]
+diff_prevent[, mra_pe_ci  := make_pe_ci(pe_mra, lci_mra, uci_mra, round_n = -3)]
+diff_prevent[, ckd_pe_ci  := make_pe_ci(pe_ckd, lci_ckd, uci_ckd, round_n = -3)]
+diff_prevent[, dm_pe_ci   := make_pe_ci(pe_dm, lci_dm, uci_dm, round_n = -3)]
+diff_prevent[, dm_ckd_pe_ci := make_pe_ci(pe_dm_ckd, lci_dm_ckd, uci_dm_ckd, round_n = -3)]
+
+
+#Total N
+diff_prevent[, n_pe_ci := make_pe_ci_mil(n_pe, n_lci, n_uci, n = 1)]
+#Eligibility
+diff_prevent[, n_pe_ci_sglt2 := make_pe_ci_mil(n_pe_sglt2, n_lci_sglt2, n_uci_sglt2, n = 1)]
+diff_prevent[, n_pe_ci_glp1 := make_pe_ci_mil(n_pe_glp1, n_lci_glp1, n_uci_glp1, n = 1)]
+diff_prevent[, n_pe_ci_mra := make_pe_ci_mil(n_pe_mra, n_lci_mra, n_uci_mra, n = 1)]
+diff_prevent[, n_pe_ci_any := make_pe_ci_mil(n_pe_any, n_lci_any, n_uci_any, n = 1)]
+#NNT
+diff_prevent[, nnt_pe_ci := make_pe_ci(nnt_pe, nnt_lci, nnt_uci, round_n = 0)]
+
+#Convert threshold to numeric
+diff_prevent[, threshold := as.numeric(threshold)]
+
+```
+
+###Cost
+
+```{r}
+
+#Cash price (GoodRx)
+sglt2_cash_pricing <- 354.89*(365/30)*10
+glp1_cash_pricing <- 349*(365/(7*4))*10
+mra_cash_pricing <- 666.58*(365/30)*10
+
+#SGLT-2 pricing
+diff_prevent[, price_pe_sglt2 := n_pe_sglt2 * sglt2_cash_pricing]
+diff_prevent[, price_lci_sglt2 := n_lci_sglt2 * sglt2_cash_pricing]
+diff_prevent[, price_uci_sglt2 := n_uci_sglt2 * sglt2_cash_pricing]
+
+#GLP-1 pricing
+diff_prevent[, price_pe_glp1 := n_pe_glp1 * glp1_cash_pricing]
+diff_prevent[, price_lci_glp1 := n_lci_glp1 * glp1_cash_pricing]
+diff_prevent[, price_uci_glp1 := n_uci_glp1 * glp1_cash_pricing]
+
+#MRA pricing
+diff_prevent[, price_pe_mra := n_pe_mra * mra_cash_pricing]
+diff_prevent[, price_lci_mra := n_lci_mra * mra_cash_pricing]
+diff_prevent[, price_uci_mra := n_uci_mra * mra_cash_pricing]
+
+diff_prevent[, price_pe_total := price_pe_mra + price_pe_sglt2 + price_pe_glp1]
+diff_prevent[, price_pe_total/1e09]
+```
+
+### Plot
+
+#### First set
+
+##### Threshold vs eligible + prevented
+
+```{r}
+
+t_v_ep_df <- diff_prevent[adherence == "eighty", .(threshold,
+                                                   n_pe_any, n_lci_any, n_uci_any,
+                                                   pe, lci, uci)]
+
+t_v_ep_df <- melt(t_v_ep_df, id = "threshold", 
+                  measure.vars = list(pe = c("n_pe_any", "pe"),
+                                      lci = c("n_lci_any", "lci"),
+                                      uci = c("n_uci_any", "uci")))
+#Rename factors
+t_v_ep_df[, variable := str_replace_all(variable,
+                                   c("1" = "Number of eligible individuals",
+                                   "2" = "New cases of HF averted"))]
+
+#Create 2 ranges (one for avert, the original y axis, and one for eligibility, the 2ry y axis)
+avert_range <- range(t_v_ep_df[variable == "New cases of HF averted", -pe], na.rm = TRUE)
+elig_range  <- range(t_v_ep_df[variable == "Number of eligible individuals", pe], na.rm = TRUE)
+
+# Convert eligiblity to the range of averted HF
+t_v_ep_df[variable == "Number of eligible individuals", `:=`(
+  new_y     = rescale(pe,  to = avert_range, from = elig_range),
+  new_y_lci = rescale(lci, to = avert_range, from = elig_range),
+  new_y_uci = rescale(uci, to = avert_range, from = elig_range)
+)]
+
+# multiply averted by -1 to convert to +ve
+t_v_ep_df[variable == "New cases of HF averted", `:=`(
+  new_y     = -pe,
+  new_y_lci = -uci,
+  new_y_uci = -lci
+)]
+
+ggplot(data = t_v_ep_df,
+       aes(
+         x = threshold,
+         y = new_y,
+         ymin = new_y_lci, ymax = new_y_uci,
+         color = variable,
+         fill = variable
+       )
+       ) +
+       #Add Lines & Ribbons
+  geom_ribbon(alpha = 0.04, color = "transparent") +
+       geom_line(lwd = 2.5) +
+  geom_point(size = 4) +
+  #Scales
+      scale_x_continuous(
+      name = "Risk threshold (%)",
+      labels = function(x) x * 100,
+      breaks = seq(0, 0.2, 0.01)
+    ) +
+    scale_y_continuous(
+      name = "Averted new-onset HF, N",
+            labels = function(x) comma(x),
+      breaks = seq(0, 99e07, 5e04),
+      sec.axis = sec_axis(trans = ~ rescale(., to = elig_range, from = avert_range),
+                        name = "Number of eligible individuals, N in millions",
+                        breaks = seq(0, 18e06, 1e06),
+                        labels = function(x) x/1000000
+                        )
+      ) +
+  scale_color_manual(name = NULL,  values = c("darkgreen", "darkred")) +
+  scale_fill_manual(name = NULL,  values = c("darkgreen", "darkred")) +
+    #Add title
+    ggtitle(paste0("Eligiblity and averted new-onset HF using different PREVENT-based risk thresholds for medication allocation")) +
+    #Theme
+    theme_bw() +
+    theme(text = element_text(size = 23),
+          plot.title=element_text(face = "bold",hjust = 0.0, size = 15),
+          plot.subtitle = element_text(face = "bold", size = 10, hjust = 0.0, color = "grey45"),
+          axis.text.x = element_text(size = 20, face = "bold"),
+          axis.text.y = element_text(size = 18, face = "bold"),
+          axis.title.x = element_text(size = 25, face = "bold"),
+          axis.title.y = element_text(size = 25, face = "bold"),
+          axis.line = element_line(colour = "black", linewidth = 1.2),
+                  axis.line.y.right = element_line(colour = "darkred"),
+        axis.text.y.right = element_text(colour = "darkred"),
+        axis.title.y.right= element_text(colour = "darkred"),
+        axis.line.y.left = element_line(colour = "darkgreen"),
+        axis.text.y.left = element_text(colour = "darkgreen"),
+        axis.title.y.left = element_text(colour = "darkgreen"),
+          plot.margin = margin(0.5, 1, 0.5, 1, "cm"),
+          legend.key.width = unit(3, "cm"),
+          legend.key.height = unit(1, "cm"),
+          legend.position = c(0.7, 0.9),
+          legend.background = element_rect(fill = "transparent"),
+          legend.key = element_rect(fill = "transparent"),
+          legend.title = element_text(size = 20, face = "bold"),
+          legend.text = element_text(size = 20, face = "bold")) -> diff_t_v_ep_fig
+  
+  #Save
+  ggsave(diff_t_v_ep_fig,
+         filename = paste0("Figures/PREVENT-based reduction [threshold vs N eligible and prevented].pdf"),
+         width = 16, height = 9,
+         dpi = 600)
+           
+```
+
+##### Reductions against N medicated (and threshold)
+
+```{r}
+
+
+# Map threshold to n scales
+min_n <- min(diff_prevent[adherence == "eighty"]$n_pe_any); max_n <- max(diff_prevent[adherence == "eighty"]$n_pe_any); range_n <- max_n - min_n
+
+min_threshold <- min(diff_prevent[adherence == "eighty"]$threshold); max_threshold <- max(diff_prevent[adherence == "eighty"]$threshold); range_threshold <- max_threshold - min_threshold
+
+# Transform threshold values into n plotting scale
+diff_prevent[adherence == "eighty", threshold_on_n := (diff_prevent[adherence == "eighty"]$threshold - min_threshold) / range_threshold * range_n + min_n]
+
+
+ggplot(data = diff_prevent[adherence == "eighty"],
+       aes(
+         x = n_pe_any,
+         y = -pe,
+         ymin = -lci, ymax = -uci,
+         group = 1
+       )
+       ) +
+       #Add Lines & Ribbons
+       geom_ribbon(alpha = 0.5, lwd = 0, fill = "lightblue2") +
+       geom_line(lwd = 2.5, color = "maroon") +
+  #Scales
+      scale_x_continuous(
+      name = "N of individuals eligible for 1 or more medications, in millions",
+      labels = function(x) x/1000000,
+      breaks = seq(0, 99e07, 1e06),
+      sec.axis = sec_axis(~ (. - min_n) / range_n * - range_threshold + min_threshold,
+                          name = "PREVENT 10-year threshold to initiate treatment, %",
+                          labels = function(x) 20 + (x*100))
+    ) +
+    scale_y_continuous(
+      name = "Averted new-onset HF, N in millions",
+            labels = function(x) x/1000000,
+      breaks = seq(0, 99e07, 1e05)
+    ) +
+    #Add title
+    ggtitle(paste0("Eligiblity and averted new-onset HF using different PREVENT-based risk thresholds for medication allocation")) +
+    #Theme
+    theme_bw() +
+    theme(text = element_text(size = 23),
+          plot.title=element_text(face = "bold",hjust = 0.0, size = 15),
+          plot.subtitle = element_text(face = "bold", size = 10, hjust = 0.0, color = "grey45"),
+          axis.text.x = element_text(size = 20, face = "bold"),
+          axis.text.y = element_text(size = 20, face = "bold"),
+          axis.title.x = element_text(size = 25, face = "bold"),
+          axis.title.y = element_text(size = 25, face = "bold"),
+          axis.line = element_line(colour = "black", linewidth = 1.2),
+          plot.margin = margin(0.5, 1, 0.5, 1, "cm"),
+          legend.key.width = unit(3, "cm"),
+          legend.key.height = unit(1, "cm"),
+          legend.position = "top",
+          legend.background = element_rect(fill = "transparent"),
+          legend.key = element_rect(fill = "transparent"),
+          legend.title = element_text(size = 20, face = "bold"),
+          legend.text = element_text(size = 20, face = "bold")) +
+  coord_cartesian(ylim = c(0, NA)) -> diff_fig
+  
+  #Save
+  ggsave(diff_fig,
+         filename = paste0("Figures/PREVENT-based reduction.pdf"),
+         width = 16, height = 9,
+         dpi = 600)
+           
+
+```
+
+#####Proportional
+
+```{r}
+t_v_ep_df_prop <- diff_prevent[adherence == "eighty", .(threshold, n_relative, events_relative)]
+
+t_v_ep_df_prop <- melt(t_v_ep_df_prop, id = "threshold", 
+                  measure.vars = list(prop = c("n_relative", "events_relative")))
+t_v_ep_df_prop[, prop := as.numeric(prop)]
+na.omit(t_v_ep_df_prop) -> t_v_ep_df_prop
+#Rename factors
+t_v_ep_df_prop[, variable := str_replace_all(variable,
+                                        c("n_relative" = "Percent eligible relative to a treat all strategy",
+                                          "events_relative" = "Percent reduction in events relative to a treat all strategy"))]
+
+#Create 2 ranges (one for avert, the original y axis, and one for eligibility, the 2ry y axis)
+events_range <- range(t_v_ep_df_prop[variable == "Percent reduction in events relative to a treat all strategy", prop], na.rm = TRUE)
+n_range  <- range(t_v_ep_df_prop[variable == "Percent eligible relative to a treat all strategy", prop], na.rm = TRUE)
+
+# Convert eligiblity to the range of averted HF
+t_v_ep_df_prop[variable == "Percent eligible relative to a treat all strategy", 
+  new_y := rescale(prop,  to = events_range, from = n_range)]
+t_v_ep_df_prop[variable == "Percent reduction in events relative to a treat all strategy", 
+               new_y := prop]
+
+
+ggplot(data = t_v_ep_df_prop,
+       aes(
+         x = threshold,
+         y = new_y,
+         color = variable
+       )
+) +
+  #Add Lines & Ribbons
+  geom_line(lwd = 2.5) +
+  geom_point(size = 4.5) +
+  #Scales
+  scale_x_continuous(
+    name = "Risk threshold (%)",
+    labels = function(x) x * 100,
+    breaks = seq(0, 0.2, 0.01)
+  ) +
+  scale_y_continuous(
+    name = "% reduction in events vs a treat all strategy",
+    breaks = seq(0, 100, 5),
+    sec.axis = sec_axis(trans = ~ rescale(., to = n_range, from = events_range),
+                        name = "% eligible vs a treat all strategy",
+                        breaks = seq(0, 100, 5)
+    )
+  ) +
+  scale_color_manual(name = NULL, values = c("darkred", "darkgreen")) +
+  #Add title
+  ggtitle(paste0("Proportional eligiblity and averted new-onset HF using different PREVENT-based risk thresholds for medication allocation")) +
+  #Theme
+  theme_bw() +
+  theme(text = element_text(size = 23),
+        plot.title=element_text(face = "bold",hjust = 0.0, size = 15),
+        plot.subtitle = element_text(face = "bold", size = 10, hjust = 0.0, color = "grey45"),
+        axis.text.x = element_text(size = 20, face = "bold"),
+        axis.text.y = element_text(size = 20, face = "bold"),
+        axis.title.x = element_text(size = 25, face = "bold"),
+        axis.title.y = element_text(size = 22, face = "bold"),
+        axis.line = element_line(colour = "black", linewidth = 1.2),
+        axis.line.y.right = element_line(colour = "darkred"),
+        axis.text.y.right = element_text(colour = "darkred"),
+        axis.title.y.right= element_text(colour = "darkred"),
+        axis.line.y.left = element_line(colour = "darkgreen"),
+        axis.text.y.left = element_text(colour = "darkgreen"),
+        axis.title.y.left = element_text(colour = "darkgreen"),
+        plot.margin = margin(0.5, 1, 0.5, 1, "cm"),
+        legend.key.width = unit(3, "cm"),
+        legend.key.height = unit(1, "cm"),
+        legend.position = c(0.6, 0.925),
+        legend.background = element_rect(fill = "transparent"),
+        legend.key = element_rect(fill = "transparent"),
+        legend.title = element_text(size = 20, face = "bold"),
+        legend.text = element_text(size = 20, face = "bold")) +
+  coord_cartesian(ylim = c(NA, NA)) -> diff_t_v_ep_prop_fig
+
+#Save
+ggsave(diff_t_v_ep_prop_fig,
+       filename = paste0("Figures/PREVENT-based reduction [threshold vs proportions].pdf"),
+       width = 16, height = 9,
+       dpi = 600)
+
+
+```
+
+##### Deltas
+
+```{r}
+
+diff_prevent[adherence == "eighty", 
+             .(threshold, n_relative, events_relative,
+               n_delta = diff(n_relative %>% str_replace("---", "100") %>% as.numeric %>% c(NA, .)), 
+               events_delta = diff(events_relative %>% str_replace("---", "100") %>% as.numeric %>% c(NA, .)))] %>%
+  mutate(ratio = n_delta/events_delta) -> delta_df
+
+
+ggplot(data = delta_df,
+       aes(
+         x = threshold,
+         y = ratio
+       )
+) +
+  #Add Lines & Ribbons
+  geom_hline(linetype = "dashed", lwd = 1.5, yintercept = 1) +
+  geom_line(lwd = 2.5, color = "navyblue") +
+  geom_point(size = 4.5, color = "navyblue") +
+  #Scales
+  scale_x_continuous(
+    name = "Risk threshold (%)",
+    labels = function(x) x * 100,
+    breaks = seq(0, 0.2, 0.01)
+  ) +
+  scale_y_continuous(
+    trans = "log",
+    name = expression(frac("\U2206 N of medication-eligible persons", "\U2206 averted HF cases")),
+    breaks = c(0.2, 0.5, 1, 2, 5, 10, 20)
+    ) +
+  annotate(geom = "text", x = 0.14, y = 1.3, size = 7/2,
+           fontface = "bold", color = "darkgreen",
+           label = "Reduction in N of eligible individuals exceeds\nreduction in averted HF cases") +
+  annotate(geom = "text", x = 0.05, y = 0.75, size = 7/2,
+           fontface = "bold", color = "darkred",
+           label = "Reduction in N of eligible individuals lesser than\nreduction in averted HF cases") +
+  #Add title
+  ggtitle("Ratio of the reduction in eligible individuals with increasing risk thresholds to the reduction in averted HF cases") +
+  #Theme
+  theme_bw() +
+  theme(text = element_text(size = 23),
+        plot.title=element_text(face = "bold",hjust = 0.0, size = 15),
+        plot.subtitle = element_text(face = "bold", size = 10, hjust = 0.0, color = "grey45"),
+        axis.text.x = element_text(size = 20, face = "bold"),
+        axis.text.y = element_text(size = 20, face = "bold"),
+        axis.title.x = element_text(size = 25, face = "bold"),
+        axis.title.y = element_text(size = 22, face = "bold"),
+        axis.line = element_line(colour = "black", linewidth = 1.2),
+        plot.margin = margin(0.5, 1, 0.5, 1, "cm"),
+        legend.key.width = unit(3, "cm"),
+        legend.key.height = unit(1, "cm"),
+        legend.position = c(0.6, 0.9),
+        legend.background = element_rect(fill = "transparent"),
+        legend.key = element_rect(fill = "transparent"),
+        legend.title = element_text(size = 20, face = "bold"),
+        legend.text = element_text(size = 20, face = "bold")) +
+  coord_cartesian(ylim = c(NA, NA)) -> delta_prop_fig
+
+#Save
+ggsave(delta_prop_fig,
+       filename = paste0("Figures/PREVENT-based reduction [Proportional delta].pdf"),
+       width = 16, height = 9,
+       device = cairo_pdf,
+       dpi = 600)
+
+
+```
+
+##### NNT
+
+```{r}
+
+
+ggplot(data = diff_prevent[adherence == "eighty"],
+       aes(
+         x = threshold,
+         y = nnt_pe, ymin = nnt_lci, ymax = nnt_uci
+       )
+) +
+  #Add Lines & Ribbons
+  geom_ribbon(alpha = 0.2, fill = "skyblue", color = "transparent") +
+  geom_line(lwd = 2.5, color = "maroon") +
+  geom_point(size = 4.5, color = "maroon") +
+  #Scales
+  scale_x_continuous(
+    name = "Risk threshold (%)",
+    labels = function(x) x * 100,
+    breaks = seq(0, 0.2, 0.01)
+  ) +
+  scale_y_continuous(
+    name = "Number needed to treat",
+    seq(0, 50, 5),
+    sec.axis = sec_axis(trans = ~ 100/.,
+                        name = "Absolute risk reduction (%)",
+                        breaks = c(4, 5, 6, 8, 10, 15, 20, 25),
+    )
+  ) +
+  #Add title
+  ggtitle("Number needed to treat and absolute risk reduction across varying risk thresholds") +
+  #Theme
+  theme_bw() +
+  theme(text = element_text(size = 23),
+        plot.title=element_text(face = "bold",hjust = 0.0, size = 15),
+        plot.subtitle = element_text(face = "bold", size = 10, hjust = 0.0, color = "grey45"),
+        axis.text.x = element_text(size = 20, face = "bold"),
+        axis.text.y = element_text(size = 20, face = "bold"),
+        axis.title.x = element_text(size = 25, face = "bold"),
+        axis.title.y = element_text(size = 22, face = "bold"),
+        axis.line = element_line(colour = "black", linewidth = 1.2),
+        plot.margin = margin(0.5, 1, 0.5, 1, "cm"),
+        legend.key.width = unit(3, "cm"),
+        legend.key.height = unit(1, "cm"),
+        legend.position = c(0.6, 0.9),
+        legend.background = element_rect(fill = "transparent"),
+        legend.key = element_rect(fill = "transparent"),
+        legend.title = element_text(size = 20, face = "bold"),
+        legend.text = element_text(size = 20, face = "bold")) +
+  coord_cartesian(ylim = c(NA, NA)) -> nnt_fig
+
+#Save
+ggsave(nnt_fig,
+       filename = paste0("Figures/PREVENT-based reduction [NNT Figure].pdf"),
+       width = 16, height = 9,
+       device = cairo_pdf,
+       dpi = 600)
+
+
+
+
+```
+
+#### Second set
+
+##### N eligible by med
+
+```{r}
+
+diff_prevent[adherence == "eighty"] %>%
+         select(threshold, 
+                n_pe_sglt2_only, n_pe_glp1_only, n_pe_mra_only,
+                n_pe_glp1_mra, n_pe_sglt2_glp1, n_pe_sglt2_mra,
+                n_pe_triple
+                ) %>%
+  melt(id.vars = "threshold",
+       variable.name = c("drug"),
+       value.name = "n"
+       ) %>%
+  mutate(drug = str_replace_all(drug, c("^n_pe_sglt2_only" = "SGLT-2i only",
+                                        "^n_pe_glp1_only" = "GLP-1RA only",
+                                        "^n_pe_mra_only" = "MRA only",
+                                        "n_pe_sglt2_glp1" = "SGLT-2i & GLP-1RA",
+                                        "n_pe_sglt2_mra" = "SGLT-2i & MRA",
+                                        "n_pe_glp1_mra" = "GLP-1 & MRA",
+                                        "n_pe_triple" = "SGLT-2i & GLP-1 & MRA"))) -> meds_n_df
+  meds_n_df[, drug := factor(drug)]
+
+
+ggplot(data = meds_n_df[n > 0],
+                aes(x = threshold,
+                    y = n,
+                    fill = drug)) +
+           geom_area(lwd = 0, color = "black") +
+           ggtitle("Number of adults eligible for each medication at each risk threshold") +
+           scale_y_continuous(expand = c(0, 0),
+                              name = "Number, in millions",
+                              labels = function(x) x/1000000,
+      breaks = seq(0, 99e07, 1e06),
+                              sec.axis = dup_axis(name = "Number, in millions")
+                              ) +
+           scale_x_continuous(expand = c(0, 0),
+                              labels = function(x) (x*100),
+                              breaks = seq(0, 20, 1)/100,
+                              name = "PREVENT-based 10-year risk threshold (%)") +
+           scale_fill_nejm(name = NULL) +
+           theme_bw() +
+           theme(text = element_text(size = 23, face = "bold"),
+                 plot.title=element_text(face = "bold",hjust = 0.0, size = 18),
+                 axis.text.x = element_text(size = 19, face = "bold"),
+                 axis.text.y = element_text(size = 19, face = "bold"),
+                 axis.title.x = element_text(size = 22, face = "bold"),
+                 axis.title.y = element_text(size = 22, face = "bold"),
+                 axis.line = element_line(colour = "black", size = 0),
+          plot.margin = margin(0.5, 1, 0.5, 1, "cm"),
+                 panel.grid = element_blank(),
+                 legend.position = "bottom",
+                 legend.key.width = unit(4, "cm"),
+                 legend.key.height = unit(0.8, "cm")
+                 ) -> meds_eligibility_fig
+              
+         #Save
+         ggsave(meds_eligibility_fig,
+                filename = paste0("Figures/Meds eligiblity figure.pdf"),
+                dpi = 600,
+                width = 16, height = 9)
+
+```
+
+##### Reductions by med
+
+```{r}
+diff_prevent[adherence == "eighty"] %>%
+  select(threshold, 
+         pe_sglt2_only, pe_glp1_only, pe_mra_only,
+         pe_glp1_mra, pe_sglt2_glp1, pe_sglt2_mra,
+         pe_triple
+  ) %>%
+  melt(id.vars = "threshold",
+       variable.name = c("drug"),
+       value.name = "n"
+  ) %>%
+  mutate(drug = str_replace_all(drug, c("^pe_sglt2_only" = "SGLT-2i only",
+                                        "^pe_glp1_only" = "GLP-1RA only",
+                                        "^pe_mra_only" = "MRA only",
+                                        "pe_sglt2_glp1" = "SGLT-2i & GLP-1RA",
+                                        "pe_sglt2_mra" = "SGLT-2i & MRA",
+                                        "pe_glp1_mra" = "GLP-1 & MRA",
+                                        "pe_triple" = "SGLT-2i & GLP-1 & MRA"))) -> meds_diff_df
+
+
+#Plot
+ggplot(data = meds_diff_df[n < 0],
+       aes(x = threshold,
+           y = -n,
+           fill = drug)) +
+  geom_area(lwd = 0, color = "black") +
+  ggtitle("Number of new HF cases averted at each risk threshold according to drug eligibility") +
+  scale_y_continuous(expand = c(0, 0),
+                     name = "Number of new HF cases averted",
+                     breaks = seq(0, 99e07, 1e05),
+                     limits = c(0, 6.1e05),
+                     sec.axis = dup_axis(name = "Number of new HF cases averted"),
+                     labels = function(x) comma(x)
+  ) +
+  scale_x_continuous(expand = c(0, 0),
+                     labels = function(x) (x*100),
+                     breaks = seq(0, 20, 1)/100,
+                     name = "PREVENT-based 10-year risk threshold (%)") +
+  scale_fill_nejm(name = NULL) +
+  theme_bw() +
+  theme(text = element_text(size = 23, face = "bold"),
+        plot.title=element_text(face = "bold",hjust = 0.0, size = 18),
+        axis.text.x = element_text(size = 19, face = "bold"),
+        axis.text.y = element_text(size = 19, face = "bold"),
+        axis.title.x = element_text(size = 22, face = "bold"),
+        axis.title.y = element_text(size = 22, face = "bold"),
+        axis.line = element_line(colour = "black", size = 0),
+        plot.margin = margin(0.5, 1, 0.5, 1, "cm"),
+        panel.grid = element_blank(),
+        legend.position = "bottom",
+        legend.key.width = unit(4, "cm"),
+        legend.key.height = unit(0.8, "cm")
+  ) -> meds_diff_fig
+
+#Save
+ggsave(meds_diff_fig,
+       filename = paste0("Figures/Meds difference figure.pdf"),
+       dpi = 600,
+       width = 16, height = 9)
+
+
+
+```
+
+##### N eligible by condition
+
+```{r}
+diff_prevent[adherence == "eighty"] %>%
+  select(threshold, 
+         n_pe_dm, n_pe_ckd, n_pe_dm_ckd
+  ) %>%
+  melt(id.vars = "threshold",
+       variable.name = c("ind"),
+       value.name = "n"
+  ) %>%
+  mutate(ind = str_replace_all(ind, c("^n_pe_dm$" = "DM (without CKD)",
+                                        "^n_pe_ckd$" = "Albuminuric CKD (without DM)",
+                                        "n_pe_dm_ckd" = "DKD"))) -> ind_n_df
+
+
+
+ggplot(data = ind_n_df[n > 0],
+       aes(x = threshold,
+           y = n,
+           fill = ind)) +
+  geom_area(lwd = 0, color = "black") +
+  ggtitle("Number of eligible adults by indication") +
+  scale_y_continuous(expand = c(0, 0),
+                     name = "Number, in millions",
+                     labels = function(x) x/1000000,
+                     breaks = seq(0, 99e07, 1e06),
+                     sec.axis = dup_axis(name = "Number, in millions")
+  ) +
+  scale_x_continuous(expand = c(0, 0),
+                     labels = function(x) (x*100),
+                     breaks = seq(0, 20, 1)/100,
+                     name = "PREVENT-based 10-year risk threshold (%)") +
+  scale_fill_nejm(name = NULL) +
+  theme_bw() +
+  theme(text = element_text(size = 23, face = "bold"),
+        plot.title=element_text(face = "bold",hjust = 0.0, size = 18),
+        axis.text.x = element_text(size = 19, face = "bold"),
+        axis.text.y = element_text(size = 19, face = "bold"),
+        axis.title.x = element_text(size = 22, face = "bold"),
+        axis.title.y = element_text(size = 22, face = "bold"),
+        axis.line = element_line(colour = "black", size = 0),
+        plot.margin = margin(0.5, 1, 0.5, 1, "cm"),
+        panel.grid = element_blank(),
+        legend.position = "bottom",
+        legend.text = element_text(size = 12, face = "bold"),
+        legend.key.width = unit(4, "cm"),
+        legend.key.height = unit(0.8, "cm")
+  ) -> ind_eligibility_fig
+
+#Save
+ggsave(ind_eligibility_fig,
+       filename = paste0("Figures/Inds eligiblity figure.pdf"),
+       dpi = 600,
+       width = 16, height = 9)
+
+
+```
+
+##### Reductions by condition
+
+```{r}
+
+diff_prevent[adherence == "eighty"] %>%
+  select(threshold, 
+         pe_dm, pe_ckd, pe_dm_ckd
+  ) %>%
+  melt(id.vars = "threshold",
+       variable.name = c("ind"),
+       value.name = "n"
+  ) %>%
+  mutate(ind = str_replace_all(ind, c("^pe_dm$" = "DM (without CKD)",
+                                        "^pe_ckd$" = "Albuminuric CKD (without DM)",
+                                        "pe_dm_ckd" = "DKD"))) -> ind_diff_df
+
+
+
+ggplot(data = ind_diff_df,
+       aes(x = threshold,
+           y = -n,
+           fill = ind)) +
+  geom_area(lwd = 0, color = "black") +
+  ggtitle("Number of new HF cases averted at each risk threshold by indication") +
+  scale_y_continuous(expand = c(0, 0),
+                     name = "Number of new HF cases averted",
+                     breaks = seq(0, 99e07, 1e05),
+                     limits = c(0, 6.1e05),
+                     sec.axis = dup_axis(name = "Number of new HF cases averted"),
+                     labels = function(x) comma(x)
+  ) +
+  scale_x_continuous(expand = c(0, 0),
+                     labels = function(x) (x*100),
+                     breaks = seq(0, 20, 1)/100,
+                     name = "PREVENT-based 10-year risk threshold (%)") +
+  scale_fill_nejm(name = NULL) +
+  theme_bw() +
+  theme(text = element_text(size = 23, face = "bold"),
+        plot.title=element_text(face = "bold",hjust = 0.0, size = 18),
+        axis.text.x = element_text(size = 19, face = "bold"),
+        axis.text.y = element_text(size = 19, face = "bold"),
+        axis.title.x = element_text(size = 22, face = "bold"),
+        axis.title.y = element_text(size = 22, face = "bold"),
+        axis.line = element_line(colour = "black", size = 0),
+        plot.margin = margin(0.5, 1, 0.5, 1, "cm"),
+        panel.grid = element_blank(),
+        legend.position = "bottom",
+        legend.key.width = unit(4, "cm"),
+        legend.key.height = unit(0.8, "cm")
+  ) -> ind_diff_fig
+
+#Save
+ggsave(ind_diff_fig,
+       filename = paste0("Figures/Indications difference figure.pdf"),
+       dpi = 600,
+       width = 16, height = 9)
+
+```
+
+### Rescale
+
+```{r}
+rescale_ggplot <-
+  theme(
+  plot.title = element_text(size = 7, face = "bold", color = "transparent", hjust = 0),
+  plot.subtitle = element_blank(),
+  axis.text.x = element_text(size = rel(0.55), face = "bold"),
+  axis.text.y = element_text(size = rel(0.7), face = "bold"),
+  axis.title.x = element_blank(),
+  axis.title.y = element_text(size = rel(0.55), face = "bold"),
+  axis.line = element_line(colour = "black", linewidth = 1.2),
+  legend.key.width = unit(rel(0.5), "cm"),
+  legend.key.height = unit(rel(0.5), "cm"),
+  legend.text = element_text(size = rel(0.5), face = "bold")
+  )
+
+```
+
+
+### Combine first set
+
+```{r}
+library(ggpubr)
+grid_2by2 <- function(width) {
+  
+  hrzl_coords = c(0.5, 0.5, 0, 1)
+  vert_coords = c(0, 1, 0.5, 0.5)
+  line_id = c(1, 1, 2, 2)
+  grid.polygon(hrzl_coords, vert_coords, line_id, gp = gpar(lwd = width))
+}
+
+#Labels
+fig3_labels <- c(
+  "[A] Averted HF and eligibility",
+  "[B] Number needed to treat",
+  "[C] Proportional change in averted HF and eligiblity",
+  "[D] Ratio of proportional change in averted HF to eligiblity"
+) %>% paste0("   ", .)
+
+#Plot
+ggarrange(diff_t_v_ep_fig + rescale_ggplot, 
+          nnt_fig + rescale_ggplot,
+          diff_t_v_ep_prop_fig  + rescale_ggplot,
+          delta_prop_fig + rescale_ggplot, 
+          labels = fig3_labels,
+          ncol = 2, nrow = 2,
+          font.label = list(size = 15),
+          hjust = -0.01)
+
+grid_2by2(width = 3)
+fig3 <- grid.grab()
+ggsave(fig3,
+       filename = paste0("Figures/Figure 3.pdf"),
+       device = cairo_pdf,
+       width = 16,
+       height = 9,
+       dpi = 600)
+
+
+```
+
+
+### Combine second set
+```{r}
+
+grid_2by2 <- function(width) {
+  
+  hrzl_coords = c(0.5, 0.5, 0, 1)
+  vert_coords = c(0, 1, 0.5, 0.5)
+  line_id = c(1, 1, 2, 2)
+  grid.polygon(hrzl_coords, vert_coords, line_id, gp = gpar(lwd = width))
+}
+
+#Labels
+cum_fig_labels <- c(
+  "[A] Eligiblity by drug or drug combination",
+  "[B] Reductions in HF by drug or drug combination",
+  "[C] Eligiblity by indication",
+  "[D] Reductions in HF by indication"
+) %>% paste0("   ", .)
+
+#Plot
+ggarrange(meds_eligibility_fig + rescale_ggplot, 
+          meds_diff_fig  + rescale_ggplot,
+          ind_eligibility_fig + rescale_ggplot, 
+          ind_diff_fig + rescale_ggplot,
+          labels = cum_fig_labels,
+          ncol = 2, nrow = 2,
+          font.label = list(size = 15),
+          hjust = -0.01)
+
+grid_2by2(width = 3)
+cum_fig <- grid.grab()
+ggsave(cum_fig,
+       filename = paste0("Figures/Figure 4.pdf"),
+       width = 16,
+       height = 9,
+       dpi = 600)
+
+
+```
+
+
+### Tabulate
+
+```{r}
+
+#Calculate % reduction in eligibility
+lapply(names(adherences), function(adh) diff_prevent[adherence == adh, 
+                                                     n_relative := round(100*diff_prevent[adherence == adh, n_pe_any]/diff_prevent[adherence == adh][1, n_pe_any], 1) %>% format(nsmall = 1)])
+
+#Calculate % reduction in events
+lapply(names(adherences), function(adh) diff_prevent[adherence == adh, 
+                                                     events_relative := round(100*diff_prevent[adherence == adh, pe]/diff_prevent[adherence == adh][1, pe], 1) %>% format(nsmall = 1)])
+
+#Format the 0s
+diff_prevent[threshold == 0, n_relative := "---"]
+diff_prevent[threshold == 0, events_relative := "---"]
+
+
+
+#Create table titles names for different adherence degrees
+c("Supplementary Table 5. Eligibility and averted new-onset HF among patients with diabetes using different PREVENT-based risk thresholds for medication allocation (assuming 70% adherence).",
+  "Table 3. Eligibility and averted new-onset HF among patients with diabetes using different PREVENT-based risk thresholds for medication allocation.",
+"Supplementary Table 6. Eligibility and averted new-onset HF among patients with diabetes using different PREVENT-based risk thresholds for medication allocation (assuming 90% adherence).") -> table_titles
+c("Supplementary Table 5", "Table 3",  "Supplementary Table 6") -> table_names
+diff_prevent_tables <- list(
+  "adherence" = adherences, "title" = table_titles, "name" = table_names
+)
+
+library(officer)
+#Loop
+lapply(1:length(diff_prevent_tables[[1]]),
+       function(i)  {
+         diff_prevent[adherence == names(diff_prevent_tables$adherence[i])] %>%
+  select(threshold, n_pe_ci, n_pe_ci_any, n_relative, pe_ci, events_relative, nnt_pe_ci, price_pe_total) %>%
+  mutate(threshold = round(threshold*100, 0)) %>%
+  mutate(threshold = ifelse(threshold == 0, "0 (Treat all)", threshold)) %>%
+           mutate(price_pe_total = round(price_pe_total/1e09)) %>%
+    rename(`PREVENT-based 10-year Risk threshold (%)` = threshold,
+         `N with 10-year risk ≥ threshold, in millions` = n_pe_ci,
+         `N eligible for at least 1 medication, in millions` = n_pe_ci_any,
+         `New-onset HF reduction (95% CI), in millions` = pe_ci,
+         `Number needed to treat to prevent 1 case of heart failure (95% CI)` = nnt_pe_ci,
+         `Percent eligible relative to a treat all strategy` = n_relative,
+         `Percent reduction in events relative to a treat all strategy` = events_relative,
+         `Estimated treatment cost, in billion USD` = price_pe_total) %>%
+  flextable %>%
+  merge_v(j = 1) %>%
+          #Format
+  bold(j = 1) %>%
+  bold(part = "header") %>%
+  border_inner %>% border_outer %>%
+  width(width = 1.5) %>%
+  fontsize(size = 9, part = "all") %>% 
+          #title
+  set_caption(as_paragraph(as_chunk(diff_prevent_tables$title[i], 
+                                    props = fp_text(font.family = "Arial",
+                                                    bold = T,
+                                                    font.size = 9))),
+              align_with_table = F)
+         
+       }
+       ) -> diff_prevent_fts
+
+
+#Merge tables together
+read_docx() %>%
+   body_add_flextable(diff_prevent_fts[[2]]) %>%
+  body_add_break(pos = "after") %>%
+  body_add_flextable(diff_prevent_fts[[1]]) %>%
+  body_add_break(pos = "after") %>%
+  body_add_flextable(diff_prevent_fts[[3]]) -> diff_prevent_fts
+
+#Widen pages
+body_end_block_section(diff_prevent_fts, value = block_section(
+  prop_section(page_size = page_size(width = 12)
+  )
+))
+
+  print(diff_prevent_fts, target = "Tables/Table XX and Supplementary Tables 5-6.docx")
+
+```
+
+
+## Table 1
+
+### Functions
+
+```{r}
+
+library(Hmisc)
+#Create a function to get a weighted median/IQR for continuous variables
+wtd_median_iqr <- function(var, wt, rounding = 0) {
+  paste0(round(wtd.quantile(var, weights = wt, na.rm = T)[3], rounding) %>% format(nsmall = rounding),
+         " (", round(wtd.quantile(var, weights = wt, na.rm = T)[2], rounding) %>% format(nsmall = rounding),
+         " to ",
+         round(wtd.quantile(var, weights = wt, na.rm = T)[4], rounding) %>% format(nsmall = rounding),
+         ")")
+}
+
+subset_expr_list <- list(
+  expression(age > 0),
+  expression(sglt2_eligible == 1),
+  expression(glp1_eligible == 1),
+  expression(mra_eligible == 1)
+)
+
+names(subset_expr_list) <- c("Overall", "SGLT-2i eligible", "GLP-1RA eligible", "MRA eligible")
+#Function to tabulate characteristics by survey cycle
+table_survey_fn <- function(subset_expr_list, heading_names, table_title, table_width, font_size) {
+  
+  lapply(subset_expr_list,
+         function(subset_expr) {
+           
+  list(c("Number of survey respondents", sdata$variables[eval(subset_expr), .N]),
+       c("Number of US adults (millions)", sdata$variables[eval(subset_expr), sum(weight)] %>% tomil),
+       c("Age (years)", sdata$variables[eval(subset_expr), wtd_median_iqr(age, weight)]),
+       c("Proportion of women (%)", sdata$variables[eval(subset_expr), sum(weight[sex == "female"]/sum(weight))]%>% {.*100} %>% r1),
+       c("Proportion of Non-Hispanic Black, Hispanic, or Other Minority (%)", sdata$variables[eval(subset_expr), sum(weight[race_binary == "Non-Hispanic Black, Hispanic, or Other Minority"]/sum(weight))]%>% {.*100} %>% r1),
+       c("Body mass index (kg/m²)", sdata$variables[eval(subset_expr) & !is.na(bmi), wtd_median_iqr(bmi, weight, 1)]),
+       c("Systolic Blood pressure (mmHg)", sdata$variables[eval(subset_expr) & !is.na(sbp), wtd_median_iqr(sbp, weight, 0)]),
+       c("Diastolic Blood pressure (mmHg)", sdata$variables[eval(subset_expr) & !is.na(dbp), wtd_median_iqr(dbp, weight, 0)]),
+       c("HbA1c (%)", sdata$variables[eval(subset_expr) & !is.na(hba1c), wtd_median_iqr(hba1c, weight, 1)]),
+       c("Low-density lipoprotein cholesterol (mg/dL)", sdata$variables[eval(subset_expr) & !is.na(ldl), wtd_median_iqr(ldl, weight, 0)]),
+       c("Total cholesterol (mg/dL)", sdata$variables[eval(subset_expr) & !is.na(tc), wtd_median_iqr(tc, weight, 0)]),
+       c("Triglycerides (mg/dL)", sdata$variables[eval(subset_expr) & !is.na(ldl), wtd_median_iqr(tg, weight, 0)]),
+       c("Estimated glomerular filtration rate (mL/min/1.73m²)", sdata$variables[eval(subset_expr) & !is.na(egfr), wtd_median_iqr(egfr, weight, 0)]),
+       c("Urine albumin-creatinine ratio (mg/g)", sdata$variables[eval(subset_expr) & !is.na(uacr), wtd_median_iqr(uacr, weight, 0)]),
+       c("Obesity (%)", sdata$variables[eval(subset_expr) & !is.na(bmi), sum(weight[bmi >= 30]/sum(weight))]%>% {.*100} %>% r1),
+       c("Diabetes (%)", sdata$variables[eval(subset_expr) & !is.na(hba1c), sum(weight[hba1c >= 6.5]/sum(weight))]%>% {.*100} %>% r1),
+       c("Chronic kidney disease (%)", sdata$variables[eval(subset_expr) & !is.na(ckd), sum(weight[ckd == "yes"]/sum(weight))]%>% {.*100} %>% r1),
+       c("Albuminuria >30mg/g (%)", sdata$variables[eval(subset_expr) & !is.na(uacr), sum(weight[uacr >=30]/sum(weight))]%>% {.*100} %>% r1),
+       c("Albuminuria >200mg/g (%)", sdata$variables[eval(subset_expr) & !is.na(uacr), sum(weight[uacr >=200]/sum(weight))]%>% {.*100} %>% r1),
+       c("Reduced eGFR <60kg/m2 (%)", sdata$variables[eval(subset_expr) & !is.na(egfr), sum(weight[egfr <=60]/sum(weight))]%>% {.*100} %>% r1)
+  ) 
+         }
+  ) -> table_list
+  
+  #Combine into a data.table
+  t(rbindlist(table_list))[, c(1, seq(2, length(table_list)*2, 2))] %>% data.table -> table_dt
+  
+ 
+  #Rename
+  names(table_dt) <- c("Variable", heading_names)
+  
+  #Flextable
+  flextable(table_dt) %>%
+    border_inner %>%
+    border_outer %>%
+    bold(i = 1, part = "header") %>%
+    bold(j = 1) %>%
+    set_caption(caption = as_paragraph(table_title)) %>%
+    flextable::font(fontname = "Times New Roman") %>%
+    fontsize(size = font_size) %>%
+    width(., width = table_width) -> table_flex
+  
+  #Return
+  table_flex
+}
+
+```
+
+### Tabulate
+
+```{r}
+#Tabulate baseline CCs
+table_survey_fn(subset_expr_list = subset_expr_list,
+                heading_names = names(subset_expr_list),
+                      table_title = "Table 1. Characteristics of respondents overall and according to eligibility for each medication.",
+                      table_width = 1.5,
+                      font_size = 9) %>%
+  add_footer_lines("SGLT-2i: Sodium-glucose cotransporter 2 inhibitor; GLP-1RA: Glucagon-like peptide receptor 1 agonist; MRA: Mineralocorticoid receptor antagonist") %>%
+  save_as_docx(path = "Tables/Table 1.docx")
+
+```
+
+##Missing Data
+
+```{r}
+
+#Tabulate missing data %
+list(
+    c("Age", 
+    data[cvd == "no", 
+                    r1(100*sum(weight[is.na(age)]/sum(weight)))]
+  ),
+    c("Sex", 
+    data[age %between% c(30, 79) & cvd == "no", 
+                    r1(100*sum(weight[is.na(sex)]/sum(weight)))]
+  ),
+  c("At least 1 systolic blood pressure measurement", 
+    data[age %between% c(30, 79) & cvd == "no", 
+                    r1(100*sum(weight[is.na(sbp_any)]/sum(weight)))]
+  ),
+  c("At least 1 diastolic blood pressure measurement", 
+    data[age %between% c(30, 79) & cvd == "no", 
+                    r1(100*sum(weight[is.na(dbp_any)]/sum(weight)))]
+  ),
+  c("Three systolic blood pressure measurements", 
+    data[age %between% c(30, 79) & cvd == "no", 
+                    r1(100*sum(weight[is.na(sbp)]/sum(weight)))]
+  ),
+  c("Three diastolic blood pressure measurements", 
+    data[age %between% c(30, 79) & cvd == "no", 
+                    r1(100*sum(weight[is.na(dbp)]/sum(weight)))]
+  ),
+  c("Body mass index", 
+    data[age %between% c(30, 79) & cvd == "no", 
+                    r1(100*sum(weight[is.na(bmi)]/sum(weight)))]
+  ),
+    c("Diabetes", 
+    data[age %between% c(30, 79) & cvd == "no", 
+                    r1(100*sum(weight[is.na(dm)]/sum(weight)))]
+  ),
+      c("Smoking", 
+    data[age %between% c(30, 79) & cvd == "no", 
+                    r1(100*sum(weight[is.na(smoke_now)]/sum(weight)))]
+  ),
+  c("HbA1c", 
+    data[age %between% c(30, 79) & cvd == "no", 
+                    r1(100*sum(weight[is.na(hba1c)]/sum(weight)))]
+  ),
+  c("Total cholesterol", 
+    data[age %between% c(30, 79) & cvd == "no", 
+                    r1(100*sum(weight[is.na(tc)]/sum(weight)))]
+  ),
+    c("High-density lipoprotein cholesterol", 
+    data[age %between% c(30, 79) & cvd == "no", 
+                    r1(100*sum(weight[is.na(hdl)]/sum(weight)))]
+  ),
+  c("Creatinine", 
+    data[age %between% c(30, 79) & cvd == "no", 
+                    r1(100*sum(weight[is.na(creatinine)]/sum(weight)))]
+  ),
+    c("Potassium", 
+    data[age %between% c(30, 79) & cvd == "no", 
+                    r1(100*sum(weight[is.na(potassium)]/sum(weight)))]
+  ),
+  c("Urine albumin-creatinine ratio", 
+    data[age %between% c(30, 79) & cvd == "no", 
+                    r1(100*sum(weight[is.na(uacr)]/sum(weight)))]
+  )
+) %>%
+  unlist %>%
+  matrix(.,
+         ncol = 2,
+         byrow = T) %>%
+  data.table -> missing_df
+setnames(missing_df, new = c("Variable", "Weighted % missing among patients with heart failure"))
+
+#Save as a word doc
+save_as_docx(missing_df %>% 
+               flextable %>%
+               border_inner %>%
+               border_outer %>%
+               merge_h %>%
+               bold(i = 1, part = "header") %>%
+               bold(j = 1) %>%
+               set_caption(caption = as_paragraph("Supplementary Table 2. Weighted proportions of missing data among respondents with heart failure.")) %>%
+               flextable::font(fontname = "Times New Roman") %>%
+               fontsize(size = 11) %>%
+               width(., width = c(4, 2.5)), path = "Tables/Missing data table.docx")
+
+
+```
+
+##Save
+
+```{r}
+# Save
+
+save(
+  #Datasets
+  data,
+  sdata,
+  #Trends
+  hf_inc_10yr, hf_inc_30yr, diff_prevent,
+  #Figures
+  risk_hist_figs_sgs, risk_hist_figs, diff_fig,  cum_fig,
+  min_n, range_n, range_threshold, min_threshold,
+   #File
+   file = "Rendering Data.RData")
+
+
+```
